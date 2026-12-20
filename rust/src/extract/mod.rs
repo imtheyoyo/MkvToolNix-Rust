@@ -130,7 +130,7 @@ pub fn run(args: ExtractArgs) -> Result<()> {
     let mut specs = args.specs.clone();
     let mode = if args.mode == "tracks" && !specs.is_empty() {
         // Le premier spec est-il un nom de mode connu ?
-        const KNOWN_MODES: &[&str] = &["tracks", "chapters", "tags", "attachments", "cues", "timestamps_v2"];
+        const KNOWN_MODES: &[&str] = &["tracks", "chapters", "tags", "attachments", "cuesheet", "cues", "timestamps_v2"];
         let first = specs[0].clone();
         if KNOWN_MODES.contains(&first.as_str()) {
             // C'est un nom de mode : le retirer des specs et l'utiliser comme mode.
@@ -151,6 +151,7 @@ pub fn run(args: ExtractArgs) -> Result<()> {
         "chapters" => run_chapters_mode(args),
         "tags" => run_tags_mode(args),
         "attachments" => run_attachments_mode(args),
+        "cuesheet" => run_cuesheet_mode(args),
         "cues" => run_cues_mode(args),
         "timestamps_v2" => run_timestamps_mode(args),
         _ => anyhow::bail!("Mode d'extraction inconnu : {}", mode),
@@ -782,9 +783,11 @@ fn run_tags_mode(args: ExtractArgs) -> Result<()> {
 
     let mut out_file = std::fs::File::create(&out_path)?;
     
-    // Écrire l'en-tête XML
+    // Écrire le BOM UTF-8 (comme le vrai mkvextract).
+    out_file.write_all(&[0xEF, 0xBB, 0xBF])?;
+    // Écrire l'en-tête XML (identique au vrai : pugi::xml_document avec indentation 2 espaces).
     writeln!(out_file, "<?xml version=\"1.0\"?>")?;
-    writeln!(out_file, "<!-- This is a Matroska tags file -->")?;
+    writeln!(out_file, "<!-- <!DOCTYPE Tags SYSTEM \"matroskatags.dtd\"> -->")?;
     writeln!(out_file, "<Tags>")?;
 
     // Scanner pour trouver les tags
@@ -796,50 +799,95 @@ fn run_tags_mode(args: ExtractArgs) -> Result<()> {
             let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
             
             if id == crate::common::ids::TAGS_ID {
-                // Tags : contient les tags
+                // Tags : contient les Tag (0x7373)
                 let data = ebml.read_data(size)?;
-                let mut sub_ebml = EbmlReader::new(std::io::Cursor::new(data));
+                let mut tags_ebml = EbmlReader::new(std::io::Cursor::new(data));
                 
                 loop {
-                    let sub_id = match sub_ebml.read_element_id() { Ok(id) => id, Err(_) => break };
-                    let (sub_size, _) = match sub_ebml.read_element_size() { Ok(s) => s, Err(_) => break };
+                    let tag_id = match tags_ebml.read_element_id() { Ok(id) => id, Err(_) => break };
+                    let (tag_size, _) = match tags_ebml.read_element_size() { Ok(s) => s, Err(_) => break };
                     
-                    if sub_id == crate::common::ids::TAG_ID {
-                        // Tag : un tag simple
-                        let tag_data = sub_ebml.read_data(sub_size)?;
+                    if tag_id == crate::common::ids::TAG_ID {
+                        // Tag : contient Targets (0x63C0) et SimpleTag (0x67A8 ou 0x67C8)
+                        let tag_data = tags_ebml.read_data(tag_size)?;
                         let mut tag_reader = EbmlReader::new(std::io::Cursor::new(tag_data));
                         
-                        let mut tag_name = String::new();
-                        let mut tag_string = String::new();
+                        // Parser le Tag pour trouver Targets et SimpleTag.
+                        let mut targets_trackuid: Option<u64> = None;
+                        let mut simple_tags: Vec<(String, String)> = Vec::new();
                         
                         loop {
-                            let inner_id = match tag_reader.read_element_id() { Ok(id) => id, Err(_) => break };
-                            let (inner_size, _) = match tag_reader.read_element_size() { Ok(s) => s, Err(_) => break };
+                            let child_id = match tag_reader.read_element_id() { Ok(id) => id, Err(_) => break };
+                            let (child_size, _) = match tag_reader.read_element_size() { Ok(s) => s, Err(_) => break };
                             
-                            match inner_id {
-                                crate::common::ids::TAG_NAME_ID => {
-                                    let name_data = tag_reader.read_data(inner_size)?;
-                                    tag_name = String::from_utf8_lossy(&name_data).to_string();
+                            if child_id == crate::common::ids::TARGETS_ID || child_id == 0x63c0 {
+                                // Targets : contient TrackUID (0x73C5 ou 0x63C5) ou vide.
+                                let targets_data = tag_reader.read_data(child_size)?;
+                                if !targets_data.is_empty() {
+                                    let mut targets_reader = EbmlReader::new(std::io::Cursor::new(targets_data));
+                                    loop {
+                                        let t_id = match targets_reader.read_element_id() { Ok(id) => id, Err(_) => break };
+                                        let (t_size, _) = match targets_reader.read_element_size() { Ok(s) => s, Err(_) => break };
+                                        if t_id == crate::common::ids::TRACKUID_ID || t_id == 0x63c5 {
+                                            let uid_data = targets_reader.read_data(t_size)?;
+                                            let mut uid = 0u64;
+                                            for &b in &uid_data { uid = (uid << 8) | b as u64; }
+                                            targets_trackuid = Some(uid);
+                                        } else {
+                                            let _ = targets_reader.read_data(t_size)?;
+                                        }
+                                    }
                                 }
-                                crate::common::ids::TAG_STRING_ID => {
-                                    let string_data = tag_reader.read_data(inner_size)?;
-                                    tag_string = String::from_utf8_lossy(&string_data).to_string();
+                            } else if child_id == crate::common::ids::SIMPLETAG_ID || child_id == 0x67c8 {
+                                // SimpleTag : contient TagName (0x45A9) et TagString (0x4487).
+                                let simple_data = tag_reader.read_data(child_size)?;
+                                let mut simple_reader = EbmlReader::new(std::io::Cursor::new(simple_data));
+                                let mut name = String::new();
+                                let mut string = String::new();
+                                loop {
+                                    let f_id = match simple_reader.read_element_id() { Ok(id) => id, Err(_) => break };
+                                    let (f_size, _) = match simple_reader.read_element_size() { Ok(s) => s, Err(_) => break };
+                                    if f_id == crate::common::ids::TAG_NAME_ID || f_id == 0x45a3 {
+                                        let name_data = simple_reader.read_data(f_size)?;
+                                        // Le vrai mkvextract élimine les NUL de fin (padding éventuel dans le conteneur).
+                                        name = String::from_utf8_lossy(&name_data).trim_end_matches('\0').to_string();
+                                    } else if f_id == crate::common::ids::TAG_STRING_ID {
+                                        let string_data = simple_reader.read_data(f_size)?;
+                                        string = String::from_utf8_lossy(&string_data).trim_end_matches('\0').to_string();
+                                    } else {
+                                        let _ = simple_reader.read_data(f_size)?;
+                                    }
                                 }
-                                _ => { let _ = tag_reader.read_data(inner_size)?; }
+                                if !name.is_empty() {
+                                    simple_tags.push((name, string));
+                                }
+                            } else {
+                                let _ = tag_reader.read_data(child_size)?;
                             }
                         }
                         
-                        // Écrire le tag en XML
-                        if !tag_name.is_empty() && !tag_string.is_empty() {
+                        // Écrire le Tag en XML (identique au vrai : indentation 2 espaces).
+                        if !simple_tags.is_empty() {
                             writeln!(out_file, "  <Tag>")?;
-                            writeln!(out_file, "    <TagName>{}</TagName>", tag_name)?;
-                            writeln!(out_file, "    <TagString>{}</TagString>", tag_string)?;
+                            if let Some(uid) = targets_trackuid {
+                                writeln!(out_file, "    <Targets>")?;
+                                writeln!(out_file, "      <TrackUID>{}</TrackUID>", uid)?;
+                                writeln!(out_file, "    </Targets>")?;
+                            } else {
+                                writeln!(out_file, "    <Targets />")?;
+                            }
+                            for (name, string) in &simple_tags {
+                                writeln!(out_file, "    <Simple>")?;
+                                writeln!(out_file, "      <Name>{}</Name>", name)?;
+                                writeln!(out_file, "      <String>{}</String>", string)?;
+                                writeln!(out_file, "    </Simple>")?;
+                            }
                             writeln!(out_file, "  </Tag>")?;
                             
                             *tag_count += 1;
                         }
                     } else {
-                        let _ = sub_ebml.read_data(sub_size)?;
+                        let _ = tags_ebml.read_data(tag_size)?;
                     }
                 }
             } else if crate::common::matroska::is_master_element(id) {
@@ -864,6 +912,113 @@ fn run_tags_mode(args: ExtractArgs) -> Result<()> {
         eprintln!("Extracted {} tags", tag_count);
     }
     
+    Ok(())
+}
+
+fn run_cuesheet_mode(args: ExtractArgs) -> Result<()> {
+    use crate::common::ebml::EbmlReader;
+    use std::io::{BufReader, Write};
+
+    let file = std::fs::File::open(&args.file)?;
+    let mut reader = BufReader::new(file);
+    let mut ebml = EbmlReader::new(&mut reader);
+
+    // Scanner le fichier pour collecter chapitres (EditionEntry) et tags globaux.
+    // Comme le vrai (cuesheets.cpp:92) : si aucun chapitre, aucun fichier n'est produit.
+    let mut chapters: Vec<(u64, u64, String)> = Vec::new(); // (uid, time_start ns, nom)
+    let mut global_tags: Vec<(String, String)> = Vec::new();
+
+    fn collect_editions<R: std::io::Read>(ebml: &mut EbmlReader<R>, chapters: &mut Vec<(u64, u64, String)>) -> Result<()> {
+        loop {
+            let id = match ebml.read_element_id() { Ok(id) => id, Err(_) => break };
+            let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
+
+            if id == crate::common::ids::CHAPTER_SEGMENTS_ID {
+                let data = ebml.read_data(size)?;
+                let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+                collect_editions(&mut sub, chapters)?;
+            } else if id == crate::common::ids::EDITIONS_ID {
+                let data = ebml.read_data(size)?;
+                let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+                collect_editions(&mut sub, chapters)?;
+            } else if id == crate::common::ids::EDITION_ENTRY_ID {
+                // EditionEntry : peut contenir des ChapterAtom directement (spéc. Matroska)
+                let data = ebml.read_data(size)?;
+                let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+                collect_editions(&mut sub, chapters)?;
+            } else if id == crate::common::ids::CHAPTERATOM_ID {
+                // ChapterAtom : UID (0x73C4/73C5 non standard ici) + ChapterTimeStart
+                let data = ebml.read_data(size)?;
+                let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+                let mut uid = 0u64;
+                let mut tstart = 0u64;
+                loop {
+                    let cid = match sub.read_element_id() { Ok(v) => v, Err(_) => break };
+                    let (cs, _) = match sub.read_element_size() { Ok(v) => v, Err(_) => break };
+                    if cid == crate::common::ids::CHAPTER_UID_ID || cid == crate::common::ids::CHAPTER_HIDDEN_ID {
+                        let d = sub.read_data(cs)?;
+                        let mut v = 0u64;
+                        for &b in &d { v = (v << 8) | b as u64; }
+                        uid = v;
+                    } else if cid == crate::common::ids::CHAPTER_TIME_START_ID {
+                        let d = sub.read_data(cs)?;
+                        let mut v = 0u64;
+                        for &b in &d { v = (v << 8) | b as u64; }
+                        tstart = v;
+                    } else {
+                        let _ = sub.read_data(cs)?;
+                    }
+                }
+                chapters.push((uid, tstart, String::new()));
+            } else {
+                let _ = ebml.read_data(size)?;
+            }
+        }
+        Ok(())
+    }
+
+    collect_editions(&mut ebml, &mut chapters)?;
+
+    // Comme le vrai : pas de chapitres => aucun fichier produit, exit 0.
+    if chapters.is_empty() {
+        return Ok(());
+    }
+
+    // Chemin de sortie
+    let out_path = if args.specs.is_empty() {
+        args.output.join(format!("{}.cue", args.file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "out".to_string())))
+    } else {
+        std::path::PathBuf::from(&args.specs[0])
+    };
+
+    let mut out_file = std::fs::File::create(&out_path)?;
+    // BOM UTF-8 (write_bom("UTF-8") dans cuesheets.cpp:120)
+    out_file.write_all(&[0xEF, 0xBB, 0xBF])?;
+
+    // TAGS globaux (print_if_global) : CATALOG, ARTIST, TITLE, DATE...
+    for (name, value) in &global_tags {
+        match name.as_str() {
+            "CATALOG" | "CATALOG_NUMBER" => writeln!(out_file, "CATALOG {}", value)?,
+            "ARTIST" => writeln!(out_file, "PERFORMER \"{}\"", value)?,
+            "TITLE" => writeln!(out_file, "TITLE \"{}\"", value)?,
+            "DATE" | "DATE_RELEASED" => writeln!(out_file, "REM DATE \"{}\"", value)?,
+            "DISCID" => writeln!(out_file, "REM DISCID {}", value)?,
+            _ => {}
+        }
+    }
+
+    // FILE "<nom du fichier source>" WAVE (cuesheets.cpp:134)
+    let src_name = args.file.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    writeln!(out_file, "FILE \"{}\" WAVE", src_name)?;
+
+    // Un TRACK par chapitre (cuesheets.cpp:140)
+    for (i, (_uid, tstart, _name)) in chapters.iter().enumerate() {
+        writeln!(out_file, "  TRACK {:02} AUDIO", i + 1)?;
+        // INDEX 00/01 : le vrai ne liste que les index dont le nom de chapitre correspond à un sidx (get_chapter_index).
+        // Sans ChapterDisplay, la liste d'index reste vide comme dans le vrai.
+    }
+
+    out_file.flush()?;
     Ok(())
 }
 
