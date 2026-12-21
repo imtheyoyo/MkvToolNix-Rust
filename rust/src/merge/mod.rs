@@ -419,7 +419,15 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     let split_points = parse_split_args(&args.split)?;
     
     // Limite de fichiers si --split-max-files est défini.
-    let max_files = args.split_max_files.unwrap_or(u64::MAX);
+    let max_files = match args.split_max_files {
+        Some(n) if n < 2 => {
+            // Comme l'oracle : --split-max-files doit être >= 2.
+            println!("Error: Wrong argument to '--split-max-files'.");
+            std::process::exit(2);
+        }
+        Some(n) => n,
+        None => u64::MAX,
+    };
 
     // Étape 1 : analyse des entrées via common::matroska.
     let mut all_tracks = Vec::new();
@@ -453,19 +461,16 @@ fn run_split(args: &MergeArgs) -> Result<()> {
 
     // Fonction helper pour créer un nouveau fichier de sortie.
     let create_split_file = |base_path: &std::path::Path, file_num: u64| -> Result<MkvWriter<BufWriter<std::fs::File>>> {
-        let path = if file_num == 1 {
-            base_path.to_path_buf()
+        // Comme l'oracle : toujours insérer le numéro (-001, -002, ...) avant l'extension,
+        // même pour le premier fichier.
+        let ext = base_path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        let stem = base_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let new_name = if ext.is_empty() {
+            format!("{}-{:03}", stem, file_num)
         } else {
-            // Insérer le numéro avant l'extension : base-001.ext, base-002.ext, etc.
-            let ext = base_path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            let stem = base_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let new_name = if ext.is_empty() {
-                format!("{}-{:03}", stem, file_num)
-            } else {
-                format!("{}-{:03}.{}", stem, file_num, ext)
-            };
-            base_path.with_file_name(new_name)
+            format!("{}-{:03}.{}", stem, file_num, ext)
         };
+        let path = base_path.with_file_name(new_name);
         
         let file = std::fs::File::create(&path)?;
         let mut writer = MkvWriter::new(BufWriter::new(file));
