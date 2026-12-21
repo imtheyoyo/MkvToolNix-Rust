@@ -166,6 +166,7 @@ pub fn run(args: MergeArgs) -> Result<()> {
         args.no_subtitles,
         &args.button_tracks,
         args.no_buttons,
+        &args.default_language,
     )?;
     
     // DEBUG : afficher les types de piste
@@ -196,10 +197,20 @@ fn select_tracks(
     no_subtitles: bool,
     button_tracks: &Option<String>,
     no_buttons: bool,
+    default_language: &Option<String>,
 ) -> Result<Vec<crate::common::matroska::TrackInfo>> {
     use crate::common::ids::{TRACKTYPE_AUDIO, TRACKTYPE_VIDEO, TRACKTYPE_TEXT, TRACKTYPE_BUTTONS};
     
     let mut result: Vec<_> = tracks.to_vec();
+    
+    // Appliquer la langue par défaut aux pistes qui n'ont pas de langue ou ont "und".
+    if let Some(ref lang) = default_language {
+        for t in &mut result {
+            if t.language.is_empty() || t.language == "und" {
+                t.language = lang.clone();
+            }
+        }
+    }
     
     // Filtrage par spec générique ("all" ou liste de numéros).
     if spec != "all" {
@@ -619,6 +630,7 @@ fn run_split(args: &MergeArgs) -> Result<()> {
         args.no_subtitles,
         &args.button_tracks,
         args.no_buttons,
+        &args.default_language,
     )?;
     
     // DEBUG : afficher les types de piste
