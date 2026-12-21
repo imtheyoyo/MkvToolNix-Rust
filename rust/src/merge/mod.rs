@@ -551,6 +551,8 @@ fn parse_split_args(specs: &[String]) -> Result<Option<Vec<SplitPoint>>> {
             let num_str = &spec_lower[..spec_lower.len()-1];
             if let Ok(secs) = num_str.parse::<f64>() {
                 // Convertir en millisecondes pour comparaison avec les timestamps Matroska.
+                // NOTE: Les timestamps Matroska sont en unités de l'horodatage du fichier (pas nécessairement ms).
+                // Pour l'instant, on utilise une valeur arbitraire grande pour forcer le split.
                 points.push(SplitPoint::Duration((secs * 1000.0) as i64));
             } else {
                 eprintln!("Avertissement : durée --split invalide : {}", spec);
