@@ -100,8 +100,32 @@ pub const CODECPRIVATE_ID: u64 = 0x63A2;
 pub const CODECSETTINGS_ID: u64 = 0x6386;
 pub const NAME_ID: u64 = 0x536E;
 pub const LANGUAGE_ID: u64 = 0x22B59C;
+pub const LANGUAGE_IETF_ID: u64 = 0x22B59D;
 pub const DEFAULT_DURATION_ID: u64 = 0x23E383;
 pub const DEFAULT_DECODABLE_FLAGS_ID: u64 = 0x9A;
+
+// --- Propriétés de piste (mkvpropedit, IDs d'après la spec officielle RFC 9559) ---
+pub const FLAG_ENABLED_ID: u64 = 0xB9;
+pub const FLAG_DEFAULT_ID: u64 = 0x88;
+pub const FLAG_FORCED_ID: u64 = 0x55AA;
+pub const FLAG_HEARING_IMPAIRED_ID: u64 = 0x55AB;
+pub const FLAG_VISUAL_IMPAIRED_ID: u64 = 0x55AC;
+pub const FLAG_TEXT_DESCRIPTIONS_ID: u64 = 0x55AD;
+pub const FLAG_ORIGINAL_ID: u64 = 0x55AE;
+pub const FLAG_COMMENTARY_ID: u64 = 0x55AF;
+pub const FLAG_LACING_ID: u64 = 0x9C;
+pub const CODEC_NAME_ID: u64 = 0x258688;
+pub const CODEC_DELAY_ID: u64 = 0x56AA;
+pub const TITLE_ID: u64 = 0x7BA9;
+pub const SEGMENT_FILENAME_ID: u64 = 0x7384;
+pub const PREV_FILENAME_ID: u64 = 0x3C83AB;
+pub const NEXT_FILENAME_ID: u64 = 0x3E83BB;
+/// SegmentUUID (binaire 128 bits) : 0x73A4.
+pub const SEGMENT_UID_ID: u64 = 0x73A4;
+/// PrevUUID (binaire 128 bits) : 0x3CB923.
+pub const PREV_UID_ID: u64 = 0x3CB923;
+/// NextUUID (binaire 128 bits) : 0x3EB923.
+pub const NEXT_UID_ID: u64 = 0x3EB923;
 
 // --- Video ---
 pub const VIDEO_ID: u64 = 0xE0;
@@ -112,12 +136,67 @@ pub const DISPLAYHEIGHT_ID: u64 = 0x54BB;
 pub const DISPLAYUNIT_ID: u64 = 0x54B2;
 pub const ASPECTRATIO_TYPE_ID: u64 = 0x54B4;
 
-// --- Audio ---
+// --- Éléments vidéo (mkvpropedit) ---
+/// VideoColour (sous-élément de TrackVideo) : 0x55B0.
+pub const VIDEO_COLOUR_ID: u64 = 0x55B0;
+pub const VIDEO_ALPHA_MODE_ID: u64 = 0x53C0;
+pub const VIDEO_FLAG_INTERLACED_ID: u64 = 0x9A;
+pub const VIDEO_DISPLAY_WIDTH_ID: u64 = 0x54B0;
+pub const VIDEO_DISPLAY_HEIGHT_ID: u64 = 0x54BA;
+pub const VIDEO_PIXEL_CROP_BOTTOM_ID: u64 = 0x54AA;
+pub const VIDEO_PIXEL_CROP_TOP_ID: u64 = 0x54BB;
+pub const VIDEO_PIXEL_CROP_LEFT_ID: u64 = 0x54CC;
+pub const VIDEO_PIXEL_CROP_RIGHT_ID: u64 = 0x54DD;
+pub const VIDEO_ASPECT_RATIO_ID: u64 = 0x54B3;
+pub const VIDEO_FIELD_ORDER_ID: u64 = 0x9D;
+pub const VIDEO_STEREO_MODE_ID: u64 = 0x53B8;
+pub const VIDEO_COLOUR_MATRIX_ID: u64 = 0x55B1;
+pub const VIDEO_BITS_PER_CHANNEL_ID: u64 = 0x55B2;
+pub const VIDEO_CHROMA_SUBSAMP_HORZ_ID: u64 = 0x55B3;
+pub const VIDEO_CHROMA_SUBSAMP_VERT_ID: u64 = 0x55B4;
+pub const VIDEO_CB_SUBSAMP_HORZ_ID: u64 = 0x55B5;
+pub const VIDEO_CB_SUBSAMP_VERT_ID: u64 = 0x55B6;
+pub const VIDEO_CHROMA_SIT_HORZ_ID: u64 = 0x55B7;
+pub const VIDEO_CHROMA_SIT_VERT_ID: u64 = 0x55B8;
+pub const VIDEO_COLOUR_RANGE_ID: u64 = 0x55B9;
+pub const VIDEO_COLOUR_TRANSFER_CHARACTER_ID: u64 = 0x55BA;
+pub const VIDEO_COLOUR_PRIMARIES_ID: u64 = 0x55BB;
+pub const VIDEO_COLOUR_MAX_CLLL_ID: u64 = 0x55BC;
+pub const VIDEO_COLOUR_MAX_FALL_ID: u64 = 0x55BD;
+pub const VIDEO_COLOUR_MASTER_META_ID: u64 = 0x55D0;
+pub const VIDEO_R_CHROMA_X_ID: u64 = 0x55D1;
+pub const VIDEO_R_CHROMA_Y_ID: u64 = 0x55D2;
+pub const VIDEO_G_CHROMA_X_ID: u64 = 0x55D3;
+pub const VIDEO_G_CHROMA_Y_ID: u64 = 0x55D4;
+pub const VIDEO_B_CHROMA_X_ID: u64 = 0x55D5;
+pub const VIDEO_B_CHROMA_Y_ID: u64 = 0x55D6;
+pub const VIDEO_WHITE_POINT_CHROMA_X_ID: u64 = 0x55D7;
+pub const VIDEO_WHITE_POINT_CHROMA_Y_ID: u64 = 0x55D8;
+pub const VIDEO_LUMINANCE_MAX_ID: u64 = 0x55D9;
+pub const VIDEO_LUMINANCE_MIN_ID: u64 = 0x55DA;
+pub const VIDEO_PROJECTION_ID: u64 = 0x7670;
+pub const VIDEO_PROJECTION_TYPE_ID: u64 = 0x7671;
+pub const VIDEO_PROJECTION_PRIVATE_ID: u64 = 0x7672;
+pub const VIDEO_PROJECTION_POSE_YAW_ID: u64 = 0x7673;
+pub const VIDEO_PROJECTION_POSE_PITCH_ID: u64 = 0x7674;
+pub const VIDEO_PROJECTION_POSE_ROLL_ID: u64 = 0x7675;
+
+// --- Audio (mkvpropedit) ---
 pub const AUDIO_ID: u64 = 0xE1;
+pub const AUDIO_SAMPLING_FREQ_ID: u64 = 0xB5;
+pub const AUDIO_OUTPUT_SAMPLING_FREQ_ID: u64 = 0x78B5;
+pub const AUDIO_CHANNELS_ID: u64 = 0x9F;
+pub const AUDIO_BIT_DEPTH_ID: u64 = 0x6264;
+pub const EMPHASIS_ID: u64 = 0x52F1;
+/// Alias conservé (utilisé par mkv_writer/matroska).
 pub const SAMPLINGFREQ_ID: u64 = 0xB5;
+/// Alias conservé (utilisé par mkv_writer/matroska).
 pub const OUTPUTSAMPLING_ID: u64 = 0x78B5;
+/// Alias conservé (utilisé par mkv_writer/matroska).
 pub const CHANNELS_ID: u64 = 0x9F;
+/// Alias conservé (utilisé par matroska).
 pub const CHANNELPOSITIONS_ID: u64 = 0x7D7B;
+/// Alias conservé (utilisé par matroska).
 pub const BITRATE_ID: u64 = 0x9C; // hors Audio, mais utilisé
 
 // --- Chaînes de sous-titres ---

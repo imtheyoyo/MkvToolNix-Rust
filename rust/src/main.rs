@@ -1,10 +1,11 @@
-//! Point d'entrée unique : dispatche vers mkvmerge / mkvinfo / mkvextract
+//! Point d'entrée unique : dispatche vers mkvmerge / mkvinfo / mkvextract / mkvpropedit
 //! selon le premier argument, à l'identique de l'original.
 
 mod common;
 mod extract;
 mod info;
 mod merge;
+mod propedit;
 
 use clap::Parser;
 
@@ -17,6 +18,8 @@ enum Cli {
     Info(info::InfoArgs),
     /// Extraire des pistes d'un fichier Matroska (mkvextract).
     Extract(extract::ExtractArgs),
+    /// Éditer les propriétés d'un fichier Matroska existant (mkvpropedit).
+    Propedit(propedit::PropeditArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -24,5 +27,6 @@ fn main() -> anyhow::Result<()> {
         Cli::Merge(args) => merge::run(args),
         Cli::Info(args) => info::run(args),
         Cli::Extract(args) => extract::run(args),
+        Cli::Propedit(args) => propedit::run(args),
     }
 }
