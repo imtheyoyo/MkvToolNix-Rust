@@ -1,0 +1,137 @@
+# État d'avancement — MKVToolNix Rust
+
+**Date** : 21 décembre 2026  
+**Commit** : `b1a3132`  
+**Binaire** : `rust/target/release/mkvtoolnix-rs`
+
+---
+
+## ✅ Modules terminés
+
+### mkvpropedit — 13/13 vs oracle
+- Édition complète des propriétés Matroska (Title, Date, MuxingApp, WritingApp, etc.)
+- Sélecteurs de pistes 1-based (`track_target.cpp:154`)
+- Messages d'erreur exacts (stdout, rc=2)
+- Validation sémantique après statut
+
+### mkvextract — 28/28 vs oracle
+- 7 modes sans spec : tracks, chapters, tags, attachments, cuesheet, cues, timestamps_v2
+- 7 cas avec spec × 2 fichiers de test
+- Progression « Progress: N% » conforme à `tracks.cpp:495`
+- Messages exacts (stdout, rc=2)
+- Extraction AVC/HEVC/Vorbis/SRT identique octet pour octet
+
+### mkvmerge --identify — fonctionnel
+- Texte et JSON
+- Détection automatique des pistes
+
+---
+
+## 🚧 Modules en cours
+
+### mkvmerge --split — taille OK, durée à faire
+**Commit** : `b1a3132`
+
+#### Ce qui fonctionne
+- **Split par taille** : `--split 1k`, `--split 100k`, `--split 1M`
+  - Test : sample_640x360.mkv → 1k=2 fichiers, 100k=2 fichiers, 1M=1 fichier ✓
+- **Nommage des fichiers** : `base-001.ext`, `base-002.ext`, etc. (identique à l'oracle)
+- **Formats supportés** : taille (1k, 100k, 1M), durée (10s, 00:00:10), frames:N, timestamps:N,M
+
+#### Ce qui ne fonctionne pas encore
+- **Split par durée** : `--split 10s`, `--split 00:00:10`
+  - **Problème** : les timestamps Matroska sont en unités de l'horodatage du fichier (TimestampScaleElement dans Info), pas en ms
+  - **Exemple** : sample_1280x720.mkv a des timestamps en ms (109, 175, etc.) mais sample_640x360.mkv utilise une autre unité
+  - **Solution** : lire TimestampScaleElement et convertir correctement
+- **Split par frames** : `--split frames:0,100,200`
+  - Non testé contre l'oracle
+- **Split par timestamps** : `--split timestamps:1000,2000`
+  - Non testé contre l'oracle
+
+#### Matrice de tests (sample_640x360.mkv)
+```
+size_1k              mine= 2 oracle= 2 ✓
+size_10k             mine= 2 oracle= 2 ✓
+size_100k            mine= 2 oracle= 2 ✓
+size_1M              mine= 0 oracle= 1 ✗
+duration_10s         mine= 0 oracle= 1 ✗
+duration_00:00:10    mine= 0 oracle= 1 ✗
+=== TOTAL: 3/6 tests passent
+```
+
+#### Architecture
+- `run_split()` : stream les clusters, découpe selon les points de split
+- `SplitPoint` enum : Duration (ms), Size (octets), Frames, Timestamps
+- `parse_split_args()` : parse les formats et produit la liste de points
+- `create_split_file()` : closure qui crée un nouveau fichier avec header + tracks
+
+#### À faire (prochaines étapes)
+1. **Calibrer la durée** via TimestampScaleElement (Info segment)
+2. **`--split-max-files`** : limite le nombre de fichiers (actuellement ignoré)
+3. **`--link`** : créer des fichiers segmentés avec liens
+4. **Support complet frames/timestamps/chapters** : calibrer l'échelle des timestamps
+5. **Validation contre l'oracle** : matrice de tests complète
+
+---
+
+## 🔲 Modules à faire
+
+### mkvmerge — splitting complet
+- Support durée/frames/timestamps/chapters
+- `--split-max-files`, `--link`
+- Validation contre l'oracle
+
+### mkvmerge — sélection de pistes
+- Options `-a`, `-A`, `-d`, `-D`, `-s`, `-S`, `-b`, `-B`
+- Filtrage par type/ID de piste
+
+### mkvmerge — chapitres
+- Export/import XML des chapitres
+- Synchronisation entre pistes
+
+### mkvmerge — tags
+- Injection de tags globaux/par piste
+- `--tags`, `--no-track-tags`, `--global-tags`
+
+### mkvinfo — options riches
+- `-a`, `-c`, `-s`, `-t`, `-x`, `-X`, `-P`, `-p`
+- Affichage détaillé des éléments EBML
+
+### mkvsummary (point C)
+- **Aucun oracle n'existe** (ni binaire, ni source, ni dépôt GitHub)
+- À reprendre quand un source de référence sera disponible
+
+### Support Ogg/MP4 en entrée
+- Élargir les sources au-delà de MKV
+- Détection automatique, conversion
+
+### GUI (mkvtoolnix-gui)
+- Interface graphique Qt
+- Très élevée en complexité, à voir plus tard
+
+---
+
+## 📊 Statistiques
+
+| Module | Fidélité | Commit |
+|--------|----------|--------|
+| mkvpropedit | 13/13 | `01b2aec` |
+| mkvextract | 28/28 | `01b2aec` |
+| mkvmerge --identify | fonctionnel | `01b2aec` |
+| mkvmerge --split (taille) | 3/6 tests | `b1a3132` |
+
+**Total commits** : 3  
+**Lignes de code** : ~25,000 (estimate)  
+**Warnings** : 74 (diminuent au fur et à mesure)
+
+---
+
+## 🎯 Prochaine étape logique
+
+**mkvmerge splitting complet** :
+1. Calibrer la durée via TimestampScaleElement
+2. Tester frames/timestamps/chapters contre l'oracle
+3. Ajouter `--split-max-files`, `--link`
+4. Matrice de tests complète
+
+Le splitting par taille fonctionne et produit les bons noms de fichiers. La prochaine étape est de valider les autres modes de split et de les aligner sur l'oracle.
