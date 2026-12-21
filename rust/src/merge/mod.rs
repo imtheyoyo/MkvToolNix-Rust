@@ -48,6 +48,38 @@ pub struct MergeArgs {
     /// Lier les fichiers découpés (mkvmerge : --link).
     #[arg(long = "link")]
     pub link: bool,
+
+    /// Pistes audio à inclure (mkvmerge : -a, --audio-tracks).
+    #[arg(short = 'a', long = "audio-tracks")]
+    pub audio_tracks: Option<String>,
+
+    /// Ne pas copier de piste audio (mkvmerge : -A, --no-audio).
+    #[arg(short = 'A', long = "no-audio")]
+    pub no_audio: bool,
+
+    /// Pistes vidéo à inclure (mkvmerge : -d, --video-tracks).
+    #[arg(short = 'd', long = "video-tracks")]
+    pub video_tracks: Option<String>,
+
+    /// Ne pas copier de piste vidéo (mkvmerge : -D, --no-video).
+    #[arg(short = 'D', long = "no-video")]
+    pub no_video: bool,
+
+    /// Pistes de sous-titres à inclure (mkvmerge : -s, --subtitle-tracks).
+    #[arg(short = 's', long = "subtitle-tracks")]
+    pub subtitle_tracks: Option<String>,
+
+    /// Ne pas copier de sous-titres (mkvmerge : -S, --no-subtitles).
+    #[arg(short = 'S', long = "no-subtitles")]
+    pub no_subtitles: bool,
+
+    /// Pistes de boutons à inclure (mkvmerge : -b, --button-tracks).
+    #[arg(short = 'b', long = "button-tracks")]
+    pub button_tracks: Option<String>,
+
+    /// Ne pas copier de boutons (mkvmerge : -B, --no-buttons).
+    #[arg(short = 'B', long = "no-buttons")]
+    pub no_buttons: bool,
 }
 
 pub fn run(args: MergeArgs) -> Result<()> {
@@ -78,7 +110,26 @@ pub fn run(args: MergeArgs) -> Result<()> {
     }
 
     // Étape 2 : sélection des pistes.
-    let selected = select_tracks(&all_tracks, &args.tracks, &args.delete_tracks)?;
+    let selected = select_tracks(
+        &all_tracks,
+        &args.tracks,
+        &args.delete_tracks,
+        &args.audio_tracks,
+        args.no_audio,
+        &args.video_tracks,
+        args.no_video,
+        &args.subtitle_tracks,
+        args.no_subtitles,
+        &args.button_tracks,
+        args.no_buttons,
+    )?;
+    
+    // DEBUG : afficher les types de piste
+    if std::env::var("MKVDEBUG_TRACKS").is_ok() {
+        for t in &all_tracks {
+            eprintln!("DEBUG track: number={} track_type={} codec_id={}", t.number, t.track_type, t.codec_id);
+        }
+    }
 
     // Étape 3 : écriture du Matroska de sortie (Header + Segment + Tracks + Clusters).
     write_mkv(&args.output, &selected, &args.inputs)?;
@@ -89,13 +140,69 @@ pub fn run(args: MergeArgs) -> Result<()> {
     Ok(())
 }
 
-fn select_tracks(tracks: &[crate::common::matroska::TrackInfo], spec: &str, delete: &[String]) -> Result<Vec<crate::common::matroska::TrackInfo>> {
+fn select_tracks(
+    tracks: &[crate::common::matroska::TrackInfo],
+    spec: &str,
+    delete: &[String],
+    audio_tracks: &Option<String>,
+    no_audio: bool,
+    video_tracks: &Option<String>,
+    no_video: bool,
+    subtitle_tracks: &Option<String>,
+    no_subtitles: bool,
+    button_tracks: &Option<String>,
+    no_buttons: bool,
+) -> Result<Vec<crate::common::matroska::TrackInfo>> {
+    use crate::common::ids::{TRACKTYPE_AUDIO, TRACKTYPE_VIDEO, TRACKTYPE_TEXT, TRACKTYPE_BUTTONS};
+    
     let mut result: Vec<_> = tracks.to_vec();
-    // Filtrage par spec ("all" ou liste de numéros).
+    
+    // Filtrage par spec générique ("all" ou liste de numéros).
     if spec != "all" {
         let wanted: Vec<u64> = spec.split(',').filter_map(|s| s.trim().parse().ok()).collect();
         result.retain(|t| wanted.contains(&t.number));
     }
+    
+    // Filtrage par type de piste avec les sélecteurs -a/-A, -d/-D, -s/-S, -b/-B.
+    // NOTE : les sélecteurs -a/-d utilisent les Track IDs 0-indexed (comme --identify),
+    // mais t.number est 1-indexed (TrackNumber du source). On soustrait 1.
+    result.retain(|t| {
+        let track_id_0 = t.number.saturating_sub(1); // Convertir en 0-indexed.
+        // Piste audio : si -A, exclure ; si -a avec liste, inclure seulement ceux listés.
+        if t.track_type == TRACKTYPE_AUDIO {
+            if no_audio { return false; }
+            if let Some(ref audio_spec) = audio_tracks {
+                let wanted: Vec<u64> = audio_spec.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if !wanted.contains(&track_id_0) { return false; }
+            }
+        }
+        // Piste vidéo : si -D, exclure ; si -d avec liste, inclure seulement ceux listés.
+        if t.track_type == TRACKTYPE_VIDEO {
+            if no_video { return false; }
+            if let Some(ref video_spec) = video_tracks {
+                let wanted: Vec<u64> = video_spec.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if !wanted.contains(&track_id_0) { return false; }
+            }
+        }
+        // Piste de sous-titres (TEXT) : si -S, exclure ; si -s avec liste, inclure seulement ceux listés.
+        if t.track_type == TRACKTYPE_TEXT {
+            if no_subtitles { return false; }
+            if let Some(ref sub_spec) = subtitle_tracks {
+                let wanted: Vec<u64> = sub_spec.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if !wanted.contains(&track_id_0) { return false; }
+            }
+        }
+        // Piste de boutons : si -B, exclure ; si -b avec liste, inclure seulement ceux listés.
+        if t.track_type == TRACKTYPE_BUTTONS {
+            if no_buttons { return false; }
+            if let Some(ref btn_spec) = button_tracks {
+                let wanted: Vec<u64> = btn_spec.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if !wanted.contains(&track_id_0) { return false; }
+            }
+        }
+        true
+    });
+    
     // Suppressions explicites.
     if !delete.is_empty() {
         let dels: Vec<u64> = delete.iter().filter_map(|s| s.parse().ok()).collect();
@@ -456,7 +563,26 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     }
 
     // Étape 2 : sélection des pistes.
-    let selected = select_tracks(&all_tracks, &args.tracks, &args.delete_tracks)?;
+    let selected = select_tracks(
+        &all_tracks,
+        &args.tracks,
+        &args.delete_tracks,
+        &args.audio_tracks,
+        args.no_audio,
+        &args.video_tracks,
+        args.no_video,
+        &args.subtitle_tracks,
+        args.no_subtitles,
+        &args.button_tracks,
+        args.no_buttons,
+    )?;
+    
+    // DEBUG : afficher les types de piste
+    if std::env::var("MKVDEBUG_TRACKS").is_ok() {
+        for t in &all_tracks {
+            eprintln!("DEBUG track: number={} track_type={} codec_id={}", t.number, t.track_type, t.codec_id);
+        }
+    }
 
     // Étape 3 : écrire les fichiers de sortie en streamant les clusters.
     let mut file_num = 1u64;
