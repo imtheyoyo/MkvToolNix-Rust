@@ -1539,17 +1539,15 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
                     let (sub_size, _) = match sub_ebml.read_element_size() { Ok(s) => s, Err(_) => break };
                     
                     if sub_id == crate::common::ids::TIMECODE_ID {
-                        // Timecode : le timestamp du cluster
+                        // Timecode : ENTIER NON SIGNÉ (libmatroska KaxCluster::GlobalTimestamp
+                        // lit MinTimestamp en uint64). 0x8480 -> 33920, pas -31616.
                         let time_data = sub_ebml.read_data(sub_size)?;
                         cluster_ts = 0;
                         if !time_data.is_empty() {
-                            cluster_ts = (time_data[0] as i8) as i64;
+                            cluster_ts = time_data[0] as i64;
                             for &b in &time_data[1..] {
                                 cluster_ts = (cluster_ts << 8) | (b as i64);
                             }
-                        }
-                        if std::env::var("TS_DEBUG").is_ok() {
-                            eprintln!("DBG cluster_ts={} (timecode data len={})", cluster_ts, time_data.len());
                         }
                     } else if sub_id == crate::common::ids::SIMPLEBLOCK_ID {
                         // SimpleBlock : chaque frame -> 1 timestamp, durée = DefaultDuration.
