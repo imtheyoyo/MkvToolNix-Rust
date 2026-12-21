@@ -400,8 +400,12 @@ fn run_split(args: &MergeArgs) -> Result<()> {
 
     // Étape 1 : analyse des entrées via common::matroska.
     let mut all_tracks = Vec::new();
+    let mut timecode_scale = 1_000_000u64; // Valeur par défaut : 1 ms
     for input in &args.inputs {
-        let (_info, tracks) = crate::common::matroska::read_tracks(input)?;
+        let (info, tracks) = crate::common::matroska::read_tracks(input)?;
+        if info.timecode_scale > 0 {
+            timecode_scale = info.timecode_scale;
+        }
         all_tracks.extend(tracks);
     }
 
@@ -458,7 +462,10 @@ fn run_split(args: &MergeArgs) -> Result<()> {
                     match point {
                         SplitPoint::Duration(ns) => {
                             if let Some(first_ts) = first_timestamp_in_file {
-                                if timecode - first_ts >= *ns {
+                                // Convertir les timestamps en ms using the timecode scale.
+                                let current_ts_ms = crate::common::pure_streams::tscale_to_ms(timecode, timecode_scale) as i64;
+                                let first_ts_ms = crate::common::pure_streams::tscale_to_ms(first_ts, timecode_scale) as i64;
+                                if current_ts_ms - first_ts_ms >= *ns {
                                     should_split = true;
                                     break;
                                 }
