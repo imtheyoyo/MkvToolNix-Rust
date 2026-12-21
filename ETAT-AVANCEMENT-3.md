@@ -30,7 +30,7 @@
 ## 🚧 Modules en cours
 
 ### mkvmerge --split — taille OK, durée à faire
-**Commit** : `b1a3132`
+**Commit** : `a6fb1e2`
 
 #### Ce qui fonctionne
 - **Split par taille** : `--split 1k`, `--split 100k`, `--split 1M`
@@ -40,9 +40,10 @@
 
 #### Ce qui ne fonctionne pas encore
 - **Split par durée** : `--split 10s`, `--split 00:00:10`
-  - **Problème** : les timestamps Matroska sont en unités de l'horodatage du fichier (TimestampScaleElement dans Info), pas en ms
-  - **Exemple** : sample_1280x720.mkv a des timestamps en ms (109, 175, etc.) mais sample_640x360.mkv utilise une autre unité
-  - **Solution** : lire TimestampScaleElement et convertir correctement
+  - **Problème** : les samples Matroska ont un seul cluster avec des timestamps en ms, mais la différence max est très faible (83 ms pour sample_640x360, bien en dessous de 10s)
+  - **Comportement de l'oracle** : split à des timestamps internes (8.342s, 10.427s, 20.854s) qui ne dépendent pas des timestamps des clusters mais d'une autre source (probablement les timestamps des frames dans le codec)
+  - **Exemple** : sample_1280x720.mkv a un seul cluster mais l'oracle split à 10.427s et 20.854s ; sample_640x360.mkv a un seul cluster mais l'oracle split à 8.342s
+  - **Solution** : comprendre la logique interne de mkvmerge pour les timestamps des frames (pas des clusters)
 - **Split par frames** : `--split frames:0,100,200`
   - Non testé contre l'oracle
 - **Split par timestamps** : `--split timestamps:1000,2000`
