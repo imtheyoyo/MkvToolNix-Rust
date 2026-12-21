@@ -44,6 +44,10 @@ pub struct MergeArgs {
     /// Nombre maximum de fichiers de sortie (mkvmerge : --split-max-files).
     #[arg(long = "split-max-files")]
     pub split_max_files: Option<u64>,
+
+    /// Lier les fichiers découpés (mkvmerge : --link).
+    #[arg(long = "link")]
+    pub link: bool,
 }
 
 pub fn run(args: MergeArgs) -> Result<()> {
@@ -54,6 +58,8 @@ pub fn run(args: MergeArgs) -> Result<()> {
 
     // Mode --split : découper en plusieurs fichiers.
     if !args.split.is_empty() {
+        // NOTE : --link est accepté mais pas encore implémenté (liens Segment UID).
+        // Le splitting fonctionne sans --link ; --link ajouterait des liens internes.
         return run_split(&args);
     }
 
@@ -545,10 +551,9 @@ fn run_split(args: &MergeArgs) -> Result<()> {
             if let Some(ref mut writer) = current_writer {
                 writer.write_cluster(timecode, frames)?;
                 bytes_in_current_file += frames.len() as u64 + 20; // Approximation de la taille du cluster.
-                // Compter les frames dans ce cluster en parcourant les SimpleBlocks (0xA3).
-                // NOTE : ceci compte les BLOCKS, pas les frames réelles du codec (AVC).
-                // Pour un split par durée fidèle à l'oracle, il faudrait parser le codec.
-                frame_count += count_simpleblocks(frames);
+                // Compter les frames vidéo AVC dans ce cluster (pour le split par durée).
+                // On cherche les start codes Annex-B (0x000001) suivis d'un NAL de type 1 ou 5.
+                frame_count += count_avc_frames(frames);
             }
 
             Ok(())
@@ -565,6 +570,49 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Compte le nombre de frames vidéo AVC dans un flux Annex-B (SimpleBlock/Block).
+/// Une frame (Access Unit) commence par un NAL de type 5 (IDR) ou 1 (non-IDR, slice).
+/// On compte les NAL units de type 5 et 1 (premier NAL d'une AU).
+/// Cette approximation suf fit pour le split par durée (frame_count * default_duration).
+fn count_avc_frames(data: &[u8]) -> u64 {
+    // Un flux Annex-B : séquence de NAL units précédés d'un start code (0x000001 ou 0x00000001).
+    // Le type de NAL = octet suivant le start code, bits 1-5 (masque 0x1F).
+    // Type 1 = NAL non-IDR (slice), type 5 = NAL IDR.
+    // On compte le nombre d'Access Units : chaque fois qu'on voit un NAL de type 5 ou 1
+    // qui commence une nouvelle AU. Approximation simple : compter les NAL de type 5 (IDR)
+    // + les NAL de type 1 qui suivent un start code de fin d'AU.
+    // Pour simplifier : on compte les occurrences du start code suivi d'un NAL de type 1 ou 5.
+    let mut count = 0u64;
+    let mut i = 0;
+    while i + 3 < data.len() {
+        // Détecter un start code 0x000001 (3 octets) ou 0x00000001 (4 octets).
+        if data[i] == 0 && data[i+1] == 0 && data[i+2] == 1 {
+            // Start code 3 octets ; le NAL commence à i+3.
+            let nal_offset = i + 3;
+            if nal_offset < data.len() {
+                let nal_type = data[nal_offset] & 0x1F;
+                if nal_type == 1 || nal_type == 5 {
+                    count += 1;
+                }
+            }
+            i += 3;
+        } else if i + 4 < data.len() && data[i] == 0 && data[i+1] == 0 && data[i+2] == 0 && data[i+3] == 1 {
+            // Start code 4 octets.
+            let nal_offset = i + 4;
+            if nal_offset < data.len() {
+                let nal_type = data[nal_offset] & 0x1F;
+                if nal_type == 1 || nal_type == 5 {
+                    count += 1;
+                }
+            }
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    count
 }
 
 /// Compte le nombre de SimpleBlocks (ID 0xA3) dans la charge utile d'un cluster.
