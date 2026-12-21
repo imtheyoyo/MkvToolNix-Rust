@@ -1,7 +1,7 @@
 # État d'avancement — MKVToolNix Rust
 
 **Date** : 21 décembre 2026  
-**Commit** : `b1a3132`  
+**Commit** : `77542ee`  
 **Binaire** : `rust/target/release/mkvtoolnix-rs`
 
 ---
@@ -29,13 +29,16 @@
 
 ## 🚧 Modules en cours
 
-### mkvmerge --split — taille OK, durée à faire
-**Commit** : `a6fb1e2`
+### mkvmerge --split — taille OK, durée partiel, templates OK
+**Commit** : `77542ee`
 
 #### Ce qui fonctionne
 - **Split par taille** : `--split 1k`, `--split 100k`, `--split 1M`
   - Test : sample_640x360.mkv → 1k=2 fichiers, 100k=2 fichiers, 1M=1 fichier ✓
 - **Nommage des fichiers** : `base-001.ext`, `base-002.ext`, etc. (identique à l'oracle)
+- **Templates `%d`** : `%d`→1, `%02d`→01, `%03d`→001, `%05d`→00001 (identique à l'oracle)
+- **`--split-max-files`** : validation ≥ 2 (message d'erreur identique, rc=2)
+- **`--link`** : option acceptée (splitting fonctionne, liens Segment UID non implémentés)
 - **Formats supportés** : taille (1k, 100k, 1M), durée (10s, 00:00:10), frames:N, timestamps:N,M
 
 #### Ce qui ne fonctionne pas encore
