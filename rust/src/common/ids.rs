@@ -210,6 +210,7 @@ pub const TRACKTYPE_LOGO: u64 = 0x10;
 pub const TRACKTYPE_BUTTONS: u64 = 0x11;
 pub const TRACKTYPE_CONTROL: u64 = 0x12;
 pub const TRACKTYPE_TEXT: u64 = 0x20; // V_TEXT / S_TEXT / etc.
+pub const TRACKTYPE_SUBTITLES: u64 = 0x11; // Alias pour les sous-titres
 
 /// CodecIDs les plus fréquents (pendant de `common/codecid.h` allégé).
 pub fn tracktype_from_codec_id(codec_id: &str) -> u64 {

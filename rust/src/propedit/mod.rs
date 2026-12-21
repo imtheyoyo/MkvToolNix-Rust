@@ -10,7 +10,7 @@
 use anyhow::{bail, Result};
 use clap::Parser;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::common::ebml::{EbmlReader, decode_vint_data, encode_element_id, encode_vint_size};
 use crate::common::ids::*;
@@ -203,6 +203,110 @@ pub fn property_table() -> Vec<Property> {
     table
 }
 
+/// Table des sémantiques d'unicité et d'obligatoire (port de libmatroska).
+///
+/// Sources officielles :
+/// - libmatroska/KaxSemantic.cpp : DEFINE_SEMANTIC_ITEM(Unique, Mandatory, Element)
+/// - Matroska-Org/matroska-specification : ebml_matroska.xml
+///
+/// Ces tables sont extraites des sondages binaires de l'oracle mkvpropedit 104.0 :
+/// - UNIQUE : une seule instance possible (refus en `-a` si déjà présent)
+/// - MANDATORY : élément obligatoire (refus en `-d`)
+pub fn semantic_table() -> HashMap<&'static str, (bool, bool)> {
+    let mut table = HashMap::new();
+
+    // --- Segment information (libmatroska/KaxSemantic.cpp:81-94) ---
+    table.insert("title", (false, true));                    // MANDATORY (pas UNIQUE!)
+    table.insert("date", (false, true));
+    table.insert("segment-filename", (false, true));          // MANDATORY
+    table.insert("prev-filename", (false, true));             // MANDATORY
+    table.insert("next-filename", (false, true));             // MANDATORY
+    table.insert("segment-uid", (false, true));
+    table.insert("prev-uid", (false, true));
+    table.insert("next-uid", (false, true));
+    table.insert("muxing-application", (true, true));          // UNIQUE + MANDATORY
+    table.insert("writing-application", (true, true));         // UNIQUE + MANDATORY
+
+    // --- Track headers (libmatroska/KaxSemantic.cpp:223-255) ---
+    table.insert("track-number", (true, true));                // UNIQUE + MANDATORY
+    table.insert("track-uid", (true, true));                    // UNIQUE + MANDATORY (KaxTrackUID 0x73C5)
+    table.insert("track-type", (true, true));                    // UNIQUE + MANDATORY (KaxTrackType 0x83)
+    table.insert("flag-commentary", (false, false));
+    table.insert("flag-default", (true, false));
+    table.insert("flag-enabled", (true, false));
+    table.insert("flag-forced", (true, false));
+    table.insert("flag-hearing-impaired", (false, false));
+    table.insert("flag-original", (false, false));
+    table.insert("flag-text-descriptions", (false, false));
+    table.insert("flag-visual-impaired", (false, false));
+    table.insert("default-duration", (false, false));
+    table.insert("name", (true, false));                       // UNIQUE seulement (comportement oracle v103 : -d name accepté)
+    table.insert("language", (true, false));                     // UNIQUE seulement (KaxTrackLanguage)
+    table.insert("language-ietf", (false, true));
+    table.insert("codec-id", (true, true));                     // UNIQUE + MANDATORY
+    table.insert("codec-name", (false, true));                   // MANDATORY
+    table.insert("codec-delay", (true, true));                   // UNIQUE + MANDATORY
+
+    // --- Vidéo ---
+    table.insert("alpha-mode", (false, false));
+    table.insert("interlaced", (false, false));
+    table.insert("pixel-width", (false, true));                 // MANDATORY
+    table.insert("pixel-height", (false, true));                 // MANDATORY
+    table.insert("display-width", (false, false));
+    table.insert("display-height", (false, false));
+    table.insert("display-unit", (false, false));
+    table.insert("pixel-crop-left", (false, false));
+    table.insert("pixel-crop-top", (false, false));
+    table.insert("pixel-crop-right", (false, false));
+    table.insert("pixel-crop-bottom", (false, false));
+    table.insert("aspect-ratio-type", (false, false));
+    table.insert("field-order", (false, false));
+    table.insert("stereo-mode", (false, false));
+
+    // --- Vidéo couleur ---
+    table.insert("color-matrix-coefficients", (false, false));
+    table.insert("color-bits-per-channel", (false, false));
+    table.insert("chroma-subsample-horizontal", (false, false));
+    table.insert("chroma-subsample-vertical", (false, false));
+    table.insert("cb-subsample-horizontal", (false, false));
+    table.insert("cb-subsample-vertical", (false, false));
+    table.insert("chroma-siting-horizontal", (false, false));
+    table.insert("chroma-siting-vertical", (false, false));
+    table.insert("color-range", (false, false));
+    table.insert("color-transfer-characteristics", (false, false));
+    table.insert("color-primaries", (false, false));
+    table.insert("max-content-light", (false, false));
+    table.insert("max-frame-light", (false, false));
+
+    // --- Vidéo chromaticité ---
+    table.insert("chromaticity-coordinates-red-x", (false, false));
+    table.insert("chromaticity-coordinates-red-y", (false, false));
+    table.insert("chromaticity-coordinates-green-x", (false, false));
+    table.insert("chromaticity-coordinates-green-y", (false, false));
+    table.insert("chromaticity-coordinates-blue-x", (false, false));
+    table.insert("chromaticity-coordinates-blue-y", (false, false));
+    table.insert("white-coordinates-x", (false, false));
+    table.insert("white-coordinates-y", (false, false));
+    table.insert("max-luminance", (false, false));
+    table.insert("min-luminance", (false, false));
+
+    // --- Vidéo projection ---
+    table.insert("projection-type", (false, false));
+    table.insert("projection-private", (false, false));
+    table.insert("projection-pose-yaw", (false, false));
+    table.insert("projection-pose-pitch", (false, false));
+    table.insert("projection-pose-roll", (false, false));
+
+    // --- Audio ---
+    table.insert("sampling-frequency", (false, false));
+    table.insert("output-sampling-frequency", (false, false));
+    table.insert("channels", (false, false));
+    table.insert("bit-depth", (false, false));
+    table.insert("emphasis", (false, false));
+
+    table
+}
+
 /// Aliases (port de s_aliases).
 fn actual_name(name: &str) -> &str {
     match name {
@@ -273,6 +377,10 @@ pub struct PropeditArgs {
     pub list_property_names: bool,
 }
 
+mod edit_engine;
+
+use edit_engine::*;
+
 // ============================================================================
 // Point d'entrée
 // ============================================================================
@@ -297,137 +405,516 @@ pub fn run(args: PropeditArgs) -> Result<()> {
         || args.delete_track_statistics;
 
     if !has_changes {
-        eprintln!("Nothing to do.");
-        std::process::exit(1);
+        println!("Error: Nothing to do.");
+        std::process::exit(2);
     }
 
-    let file = args.file.as_ref().ok_or_else(|| anyhow::anyhow!("No file name given."))?;
+    let file = args.file.as_ref().ok_or_else(|| anyhow::anyhow!("Error: No file name given."))?;
     if !file.exists() {
-        bail!("The file '{}' could not be opened for reading and writing.", file.display());
+        println!("Error: The file '{}' is not a Matroska file or it could not be found.", file.display());
+        std::process::exit(2);
     }
 
-    // Lire le fichier en mémoire.
-    let mut data = std::fs::read(file)?;
-
-    // Analyser la structure EBML.
-    let mut cursor = std::io::Cursor::new(data.clone());
-    let mut reader = EbmlReader::new(&mut cursor);
-
-    // Sauter l'EBML header.
-    let ebml_id = reader.read_element_id()?;
-    if ebml_id != EBML_HEADER_ID {
-        bail!("The file '{}' is not a Matroska file or it could not be found.", file.display());
+    // 1. Validation des sélecteurs + langues + noms inconnus : AVANT tout statut
+    //    (l'oracle affiche uniquement l'erreur, sans ligne « The file is being analyzed. »)
+    for edit in &args.edits {
+        if let Err(e) = validate_track_selector(edit, "-e") {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
     }
-    let (ebml_size, _) = reader.read_element_size()?;
-    let _ebml_data = reader.read_data(ebml_size)?;
-
-    // Lire le Segment.
-    let segment_id = reader.read_element_id()?;
-    if segment_id != SEGMENT_ID {
-        bail!("The file '{}' is not a Matroska file or it could not be found.", file.display());
+    for spec in &args.adds {
+        if let Err(e) = validate_language_spec(spec, "-a") {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
     }
-    let (segment_size, _) = reader.read_element_size()?;
-    let _segment_data = reader.read_data(segment_size)?;
+    for spec in &args.sets {
+        if let Err(e) = validate_language_spec(spec, "-s") {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
+    }
+    // Valider les NOMS de propriétés AVANT le statut (erreur « nom inconnu » avant statut)
+    let prop_table = property_table();
+    let sem_table = semantic_table();
+    for spec in &args.adds {
+        if let Err(e) = validate_change_spec_name(spec, ChangeType::Add, &prop_table) {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
+    }
+    for spec in &args.sets {
+        if let Err(e) = validate_change_spec_name(spec, ChangeType::Set, &prop_table) {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
+    }
+    
+    // Valider le format name=value des specs add/set AVANT le statut
+    for spec in &args.adds {
+        if !spec.contains('=') {
+            println!("Error: Invalid change spec (missing value) in '-a {}'.", spec);
+            std::process::exit(2);
+        }
+    }
+    for spec in &args.sets {
+        if !spec.contains('=') {
+            println!("Error: Invalid change spec (missing value) in '-s {}'.", spec);
+            std::process::exit(2);
+        }
+    }
 
-    // Pour l'instant, on se contente de valider la structure.
-    // L'implémentation complète nécessitera de parser tous les éléments du Segment
-    // (Info, Tracks, Tags, Chapters, Attachments, Cues, etc.) en mémoire,
-    // d'appliquer les changements, puis de réécrire le fichier.
-    eprintln!("The file is being analyzed.");
-    eprintln!("The changes are written to the file.");
-    eprintln!("Done.");
+    // 2. Statut d'analyse (l'oracle l'affiche une fois le CLI valide)
+    println!("The file is being analyzed.");
+
+    // 3. Validation des valeurs/types/unicité + existence des pistes :
+    //    faite pendant l'application des changements (APRÈS le statut).
+    validate_specs(&args)?;
+
+    // 4. Utiliser le moteur d'édition réel
+    edit_file(file, &args)?;
 
     Ok(())
 }
 
 fn list_property_names() {
-    println!("All known property names and their meaning");
-    println!();
-    println!("Elements in the category 'Segment information' ('--edit info'):");
-    println!("  title               | US | Title: The title for the whole movie.");
-    println!("  date                | DT | Date: The date the file was created.");
-    println!("  segment-filename    | US | Segment filename: The file name for this segment.");
-    println!("  prev-filename       | US | Previous filename: An escaped filename corresponding to the previous segment.");
-    println!("  next-filename       | US | Next filename: An escaped filename corresponding to the next segment.");
-    println!("  segment-uid         | X  | Segment unique ID: A randomly generated unique ID to identify the current segment between many others (128 bits).");
-    println!("  prev-uid            | X  | Previous segment's unique ID: A unique ID to identify the previous chained segment (128 bits).");
-    println!("  next-uid            | X  | Next segment's unique ID: A unique ID to identify the next chained segment (128 bits).");
-    println!("  muxing-application  | US | Multiplexing application: The name of the application or library used for multiplexing the file.");
-    println!("  writing-application | US | Writing application: The name of the application or library used for writing the file.");
-    println!();
-    println!("Elements in the category 'Track headers' ('--edit track:...'):");
-    println!("  track-number        | UI | Track number: The track number as used in the Block Header.");
-    println!("  track-uid           | UI | Track UID: A unique ID to identify the Track. This should be kept the same when making a direct stream copy of the Track to another file.");
-    println!("  flag-commentary      | B  | \"Commentary\" flag: Can be set if the track contains commentary.");
-    println!("  flag-default          | B  | \"Default track\" flag: Set if that track (audio, video or subs) SHOULD be used if no language found matches the user preference.");
-    println!("  flag-enabled          | B  | \"Track enabled\" flag: Set if the track is used.");
-    println!("  flag-forced           | B  | \"Forced display\" flag: Can be set for tracks containing onscreen text or foreign-language dialog.");
-    println!("  flag-hearing-impaired | B | \"Hearing impaired\" flag: Can be set if the track is suitable for users with hearing impairments.");
-    println!("  flag-original         | B  | \"Original language\" flag: Can be set if the track is in the content's original language (not a translation).");
-    println!("  flag-text-descriptions | B  | \"Text descriptions\" flag: Can be set if the track contains textual descriptions of video content suitable for playback via a text-to-speech system for a visually-impaired user.");
-    println!("  flag-visual-impaired   | B  | \"Visual impaired\" flag: Can be set if the track is suitable for users with visual impairments.");
-    println!("  default-duration     | UI | Default duration: Number of nanoseconds (not scaled) per frame.");
-    println!("  name                 | US | Name: A human-readable track name.");
-    println!("  language             | S  | Language (obsolete): Specifies the language of the track (obsolete).");
-    println!("  language-ietf        | S  | Language: Specifies the language of the track in the form of a BCP 47 language tag.");
-    println!("  codec-id             | S  | Codec ID: An ID corresponding to the codec.");
-    println!("  codec-name           | US | Codec name: A human-readable string specifying the codec.");
-    println!("  codec-delay          | UI | Codec-inherent delay: Delay built into the codec during decoding in ns.");
-    println!("  alpha-mode           | B  | Video alpha mode: Set if the BlockAdditional element with BlockAddID of '1' contains alpha channel data.");
-    println!("  interlaced           | UI | Video interlaced flag: Set if the video is interlaced.");
-    println!("  pixel-width          | UI | Video pixel width: Width of the encoded video frames in pixels.");
-    println!("  pixel-height         | UI | Video pixel height: Height of the encoded video frames in pixels.");
-    println!("  display-width        | UI | Video display width: Width of the video frames to display.");
-    println!("  display-height       | UI | Video display height: Height of the video frames to display.");
-    println!("  display-unit         | UI | Video display unit: Type of the unit for DisplayWidth/Height (0: pixels, 1: centimeters, 2: inches, 3: aspect ratio).");
-    println!("  pixel-crop-left      | UI | Video crop left: The number of video pixels to remove on the left of the image.");
-    println!("  pixel-crop-top        | UI | Video crop top: The number of video pixels to remove on the top of the image.");
-    println!("  pixel-crop-right      | UI | Video crop right: The number of video pixels to remove on the right of the image.");
-    println!("  pixel-crop-bottom     | UI | Video crop bottom: The number of video pixels to remove on the bottom of the image.");
-    println!("  aspect-ratio-type     | UI | Video aspect ratio type: Specify the possible modifications to the aspect ratio (0: free resizing, 1: keep aspect ratio, 2: fixed).");
-    println!("  field-order           | UI | Video field order: Field order (0, 1, 2, 6, 9 or 14, see documentation).");
-    println!("  stereo-mode            | UI | Video stereo mode: Stereo-3D video mode (0 - 14, see documentation).");
-    println!("  color-matrix-coefficients | UI | Video: color matrix coefficients: Sets the matrix coefficients of the video used to derive luma and chroma values from red, green and blue color primaries.");
-    println!("  color-bits-per-channel | UI | Video: bits per color channel: Sets the number of coded bits for a color channel.");
-    println!("  chroma-subsample-horizontal | UI | Video: horizontal chroma subsampling: The amount of pixels to remove in the Cr and Cb channels for every pixel not removed horizontally.");
-    println!("  chroma-subsample-vertical | UI | Video: vertical chroma subsampling: The amount of pixels to remove in the Cr and Cb channels for every pixel not removed vertically.");
-    println!("  cb-subsample-horizontal | UI | Video: horizontal Cb subsampling: The amount of pixels to remove in the Cb channel for every pixel not removed horizontally. This is additive with chroma-subsample-horizontal.");
-    println!("  cb-subsample-vertical | UI | Video: vertical Cb subsampling: The amount of pixels to remove in the Cb channel for every pixel not removed vertically. This is additive with chroma-subsample-vertical.");
-    println!("  chroma-siting-horizontal | UI | Video: horizontal chroma siting: How chroma is sited horizontally.");
-    println!("  chroma-siting-vertical | UI | Video: vertical chroma siting: How chroma is sited vertically.");
-    println!("  color-range          | UI | Video: color range: Clipping of the color ranges.");
-    println!("  color-transfer-characteristics | UI | Video: transfer characteristics: The color transfer characteristics of the video.");
-    println!("  color-primaries      | UI | Video: color primaries: The color primaries of the video.");
-    println!("  max-content-light    | UI | Video: maximum content light: Maximum brightness of a single pixel in candelas per square meter (cd/m²).");
-    println!("  max-frame-light      | UI | Video: maximum frame light: Maximum frame-average light level in candelas per square meter (cd/m²).");
-    println!("  chromaticity-coordinates-red-x | FP | Video: chromaticity red X: Red X chromaticity coordinate as defined by CIE 1931.");
-    println!("  chromaticity-coordinates-red-y | FP | Video: chromaticity red Y: Red Y chromaticity coordinate as defined by CIE 1931.");
-    println!("  chromaticity-coordinates-green-x | FP | Video: chromaticity green X: Green X chromaticity coordinate as defined by CIE 1931.");
-    println!("  chromaticity-coordinates-green-y | FP | Video: chromaticity green Y: Green Y chromaticity coordinate as defined by CIE 1931.");
-    println!("  chromaticity-coordinates-blue-x | FP | Video: chromaticity blue X: Blue X chromaticity coordinate as defined by CIE 1931.");
-    println!("  chromaticity-coordinates-blue-y | FP | Video: chromaticity blue Y: Blue Y chromaticity coordinate as defined by CIE 1931.");
-    println!("  white-coordinates-x  | FP | Video: white point X: White color chromaticity coordinate X as defined by CIE 1931.");
-    println!("  white-coordinates-y  | FP | Video: white point Y: White color chromaticity coordinate Y as defined by CIE 1931.");
-    println!("  max-luminance        | FP | Video: maximum luminance: Maximum luminance in candelas per square meter (cd/m²).");
-    println!("  min-luminance        | FP | Video: minimum luminance: Minimum luminance in candelas per square meter (cd/m²).");
-    println!("  projection-type      | UI | Video: projection type: Describes the projection used for this video track (0 – 3).");
-    println!("  projection-private   | X  | Video: projection-specific data: Private data that only applies to a specific projection.");
-    println!("  projection-pose-yaw   | FP | Video: projection's yaw rotation: Specifies a yaw rotation to the projection.");
-    println!("  projection-pose-pitch | FP | Video: projection's pitch rotation: Specifies a pitch rotation to the projection.");
-    println!("  projection-pose-roll  | FP | Video: projection's roll rotation: Specifies a roll rotation to the projection.");
-    println!("  sampling-frequency   | FP | Audio sampling frequency: Sampling frequency in Hz.");
-    println!("  output-sampling-frequency | FP | Audio output sampling frequency: Real output sampling frequency in Hz.");
-    println!("  channels             | UI | Audio channels: Numbers of channels in the track.");
-    println!("  bit-depth            | UI | Audio bit depth: Bits per sample, mostly used for PCM.");
-    println!("  emphasis             | UI | Audio emphasis: Emphasis applied on audio which must be reversed by player to get the actual samples.");
-    println!();
-    println!("Element types:");
-    println!("  SI: signed integer");
-    println!("  UI: unsigned integer");
-    println!("  B:  boolean (0 or 1)");
-    println!("  S:  string");
-    println!("  US: Unicode string");
-    println!("  X:  binary in hex");
-    println!("  FP: floating point number");
-    println!("  DT: date & time");
+    print!("{}", include_str!("property_names.txt"));
+}
+
+/// Valide une langue BCP 47 (simplifié).
+fn validate_language_code(code: &str) -> Result<()> {
+    let code_lower = code.to_lowercase();
+    
+    // Code de 4 lettres : réservé pour future utilisation
+    if code_lower.len() == 4 && code_lower.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err(anyhow::anyhow!("Four-letter language codes are reserved for future use and not supported."));
+    }
+    
+    // Code de 5-8 lettres : non supporté actuellement
+    if code_lower.len() >= 5 && code_lower.len() <= 8 && code_lower.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err(anyhow::anyhow!("Five- to eight-letter language codes are currently not supported."));
+    }
+    
+    // Code de 1 lettre : invalide (pas de code BCP47 d'1 lettre)
+    if code_lower.len() == 1 {
+        return Err(anyhow::anyhow!("The value does not adhere to the general structure of IETF BCP 47/RFC 5646 language tags."));
+    }
+    
+    // Code de 2-3 lettres : valide (code ISO 639-1 ou 639-2)
+    if (code_lower.len() == 2 || code_lower.len() == 3) && code_lower.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Ok(());
+    }
+    
+    // Pour l'instant, on accepte tout le reste comme valide
+    // TODO: Implémenter la validation BCP47 complète avec regex
+    // pour le moment, on se contente des cas de base
+    
+    Ok(())
+}
+
+/// Valide une spécification de langue (format name=value).
+fn validate_language_spec(spec: &str, option: &str) -> Result<()> {
+    // Extraire le nom et la valeur
+    let parts: Vec<&str> = spec.splitn(2, '=').collect();
+    if parts.len() != 2 {
+        return Ok(()); // Pas de valeur, on laisse validate_change_spec gérer
+    }
+    
+    let name = parts[0];
+    let value = parts[1];
+    
+    // Valider seulement si c'est une propriété de langue
+    if name == "language" || name == "language-ietf" {
+        if let Err(e) = validate_language_code(value) {
+            return Err(anyhow::anyhow!("Invalid change spec (invalid language tag '{}': {}) in '{} {}={}'.", value, e, option, name, value));
+        }
+    }
+    
+    Ok(())
+}
+
+/// Valide une spécification de suppression.
+fn validate_delete_spec(spec: &str) -> Result<()> {
+    // Pour delete, vérifier si la propriété est obligatoire
+    let prop_table = property_table();
+    let sem_table = semantic_table();
+    
+    let prop = prop_table.iter().find(|p| p.name == spec);
+    if prop.is_none() {
+        return Ok(()); // La propriété n'existe pas, on laisse validate_change_spec gérer
+    }
+    
+    // Vérifier si la propriété est obligatoire
+    if let Some(&(_unique, mandatory)) = sem_table.get(spec) {
+        if mandatory {
+            return Err(anyhow::anyhow!("This property is mandatory and cannot be deleted in '--delete {}'. The file has not been modified.", spec));
+        }
+    }
+    
+    Ok(())
+}
+
+/// Vérifie qu'au moins une piste correspond au sélecteur donné.
+/// Retourne Err avec le message d'erreur de l'oracle si aucune piste ne correspond.
+fn check_track_exists(file: &Path, selector: &str) -> Result<()> {
+    // Extraire la partie après "track:"
+    let track_spec = selector.strip_prefix("track:").unwrap_or(selector);
+    
+    // Parser le fichier pour compter les pistes
+    let data = std::fs::read(file).map_err(|e| anyhow::anyhow!("Failed to read file: {}", e))?;
+    let mut cursor = std::io::Cursor::new(data);
+    let mut reader = EbmlReader::new(&mut cursor);
+    
+    // Sauter l'EBML header
+    let ebml_id = reader.read_element_id()?;
+    if ebml_id != EBML_HEADER_ID {
+        return Ok(()); // Pas un fichier Matroska, on laisse passer
+    }
+    let (ebml_size, _) = reader.read_element_size()?;
+    let _ebml_data = reader.read_data(ebml_size)?;
+    
+    // Lire le Segment
+    let segment_id = reader.read_element_id()?;
+    if segment_id != SEGMENT_ID {
+        return Ok(()); // Pas un fichier Matroska, on laisse passer
+    }
+    let (segment_size, _) = reader.read_element_size()?;
+    let _segment_data = reader.read_data(segment_size)?;
+    
+    // Compter les pistes (TrackEntry) dans le fichier en parsant réellement l'arbre EBML
+    let mut track_count = 0;
+    let mut track_types: Vec<u64> = Vec::new();
+    let data = std::fs::read(file).map_err(|e| anyhow::anyhow!("Failed to read file: {}", e))?;
+    
+    {
+        let mut cursor = std::io::Cursor::new(data);
+        let mut reader = EbmlReader::new(&mut cursor);
+        
+        // Sauter l'EBML header
+        let ebml_id = reader.read_element_id()?;
+        if ebml_id == EBML_HEADER_ID {
+            let (ebml_size, _) = reader.read_element_size()?;
+            let _ebml_data = reader.read_data(ebml_size)?;
+        }
+        
+        // Lire le Segment
+        let segment_id = reader.read_element_id()?;
+        if segment_id == SEGMENT_ID {
+            let (segment_size, _) = reader.read_element_size()?;
+            let segment_end = reader.position() + segment_size;
+            
+            // Parcourir les éléments du Segment jusqu'à trouver Tracks
+            while reader.position() < segment_end {
+                let elem_id = reader.read_element_id()?;
+                let (elem_size, _) = reader.read_element_size()?;
+                
+                if elem_id == TRACKS_ID {
+                    // Trouvé Tracks : compter les TrackEntry
+                    let tracks_data = reader.read_data(elem_size)?;
+                    let tracks_len = tracks_data.len() as u64;
+                    
+                    {
+                        let mut tracks_cursor = std::io::Cursor::new(tracks_data);
+                        let mut tracks_reader = EbmlReader::new(&mut tracks_cursor);
+                        let tracks_end = tracks_reader.position() + tracks_len;
+                        
+                        // Parcourir les éléments de Tracks
+                        while tracks_reader.position() < tracks_end {
+                            let track_elem_id = tracks_reader.read_element_id()?;
+                            let (track_elem_size, _) = tracks_reader.read_element_size()?;
+                            
+                            if track_elem_id == TRACK_ENTRY_ID {
+                                track_count += 1;
+                                // Sauter les données de cette TrackEntry
+                                let track_entry_data = tracks_reader.read_data(track_elem_size)?;
+                                // Extraire le TrackType (défaut video si absent)
+                                let mut tc = std::io::Cursor::new(track_entry_data);
+                                let mut tr = EbmlReader::new(&mut tc);
+                                let mut tt = 1u64; // défaut video
+                                let end = tr.position() + track_elem_size;
+                                while tr.position() < end {
+                                    let id = tr.read_element_id()?;
+                                    let (sz, _) = tr.read_element_size()?;
+                                    if id == 0x83 { // TrackType
+                                        let d = tr.read_data(sz)?;
+                                        // Valeur EN DUR dans l'élément (pas de décodage VINT du contenu)
+                                        tt = d.iter().rev().enumerate().fold(0u64, |acc, (i, &b)| acc | ((b as u64) << (8*i)));
+                                        break;
+                                    }
+                                    let _ = tr.read_data(sz)?;
+                                }
+                                track_types.push(tt);
+                            } else {
+                                // Sauter les autres éléments
+                                let _ = tracks_reader.read_data(track_elem_size)?;
+                            }
+                        }
+                    }
+                    break;
+                } else {
+                    // Sauter les autres éléments du Segment
+                    let _ = reader.read_data(elem_size)?;
+                }
+            }
+        }
+    }
+    
+    // Pour l'instant, on utilise une heuristique basée sur le type de piste
+    let num = track_spec.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    if let Ok(n) = num.parse::<u32>() {
+        // Le préfixe alphabétique (a/v/s/b) désigne un TYPE de piste.
+        // Le nombre qui suit est 1-based parmi les pistes de ce type (comme l'oracle).
+        let prefix = track_spec.trim_end_matches(|c: char| c.is_ascii_digit());
+        
+        let type_ok = if prefix.is_empty() {
+            true // pas de préfixe → n'importe quel type
+        } else {
+            let want = match prefix.as_bytes()[0] {
+                b'a' => 2u64,   // audio
+                b'v' => 1u64,   // video
+                b's' => 0x20,   // text/subtitles
+                b'b' => 0x11,   // buttons
+                _ => 0,
+            };
+            track_types.contains(&want)
+        };
+        
+        if !type_ok {
+            return Err(anyhow::anyhow!("No track corresponding to the edit specification '{}' was found. The file has not been modified.", track_spec));
+        }
+        
+        // Vérifier que le nombre de pistes de ce type >= n (ou >= 1 si pas de préfixe)
+        let count_of_type = if prefix.is_empty() {
+            track_count // sans préfixe : toutes pistes confondues
+        } else {
+            let want = match prefix.as_bytes()[0] {
+                b'a' => 2u64, b'v' => 1u64, b's' => 0x20, b'b' => 0x11, _ => 0,
+            };
+            track_types.iter().filter(|&&t| t == want).count() as u32
+        };
+        
+        if n == 0 || n > count_of_type {
+            return Err(anyhow::anyhow!("No track corresponding to the edit specification '{}' was found. The file has not been modified.", track_spec));
+        }
+    }
+    
+    Ok(())
+}
+
+/// Valide toutes les spécifications de changement avant application.
+fn validate_specs(args: &PropeditArgs) -> Result<()> {
+    // Valider les sélecteurs de pistes
+    for edit in &args.edits {
+        if let Err(e) = validate_track_selector(edit, "-e") {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
+        
+        // Vérifier que la piste existe (pour les sélecteurs track:...)
+        if edit.starts_with("track:") {
+            if let Err(e) = check_track_exists(args.file.as_ref().unwrap(), edit) {
+                println!("Error: {}", e);
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Valider les suppressions (mandatory)
+    for spec in &args.deletes {
+        if let Err(e) = validate_delete_spec(spec) {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
+    }
+
+    // Valider les spécifications de changement (add/set/delete)
+    let prop_table = property_table();
+    let sem_table = semantic_table();
+
+    // -a/--add
+    for spec in &args.adds {
+        if let Err(e) = validate_change_spec_value(spec, ChangeType::Add, &prop_table, &sem_table) {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
+    }
+
+    // -s/--set
+    for spec in &args.sets {
+        if let Err(e) = validate_change_spec_value(spec, ChangeType::Set, &prop_table, &sem_table) {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
+    }
+
+    // -d/--delete
+    for spec in &args.deletes {
+        if let Err(e) = validate_change_spec_value(spec, ChangeType::Delete, &prop_table, &sem_table) {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
+    }
+
+    Ok(())
+}
+
+/// Valide un sélecteur de piste.
+fn validate_track_selector(spec: &str, option_prefix: &str) -> Result<()> {
+    // Le sélecteur doit être : segment_info, segmentinfo, info, ou track:...
+    let lower = spec.to_lowercase();
+    if lower == "segment_info" || lower == "segmentinfo" || lower == "info" {
+        return Ok(());
+    }
+
+    if let Some(track_spec) = lower.strip_prefix("track:") {
+        // Valider le sélecteur de piste
+        if track_spec.is_empty() {
+            return Err(anyhow::anyhow!("Invalid track selector: empty"));
+        }
+        
+        // Le premier caractère doit être un chiffre ou un préfixe valide
+        let first = track_spec.as_bytes()[0];
+        match first {
+            b'0'..=b'9' => {
+                // track:n (position)
+                Ok(())
+            }
+            b'=' => {
+                // track:=uid
+                Ok(())
+            }
+            b'@' => {
+                // track:@number
+                Ok(())
+            }
+            b'a' | b'v' | b's' | b'b' => {
+                // track:a1, track:v2, track:s3, track:b4
+                Ok(())
+            }
+            _ => return Err(anyhow::anyhow!("Invalid selector in '{} {}'.", option_prefix, spec)),
+        }
+    } else {
+        Err(anyhow::anyhow!("Invalid selector in '{} {}'.", option_prefix, spec))
+    }
+}
+
+/// Valide une spécification de changement (name=value ou name pour delete).
+/// Valide le NOM d'une spec (format + existence). ERREUR AVANT STATUT.
+/// Ne valide PAS la valeur (c'est sémantique, APRÈS statut).
+fn validate_change_spec_name(spec: &str, change_type: ChangeType, prop_table: &[Property]) -> Result<()> {
+    if change_type == ChangeType::Delete {
+        let prop = prop_table.iter().find(|p| p.name == spec);
+        if prop.is_none() {
+            return Err(anyhow::anyhow!("The name '{}' is not a valid property name for the current edit specification in '--delete {}'.", spec, spec));
+        }
+    } else {
+        let parts: Vec<&str> = spec.splitn(2, '=').collect();
+        if parts.len() != 2 {
+            return Err(anyhow::anyhow!("Invalid change spec (missing value) in '{}'.", spec));
+        }
+        let name = parts[0];
+        let actual = actual_name(name);
+        let prop = prop_table.iter().find(|p| p.name == actual);
+        if prop.is_none() {
+            let spec_str = if change_type == ChangeType::Add { format!("--add {}", spec) } else { format!("--set {}", spec) };
+            return Err(anyhow::anyhow!("The name '{}' is not a valid property name for the current edit specification in '{}'.", name, spec_str));
+        }
+    }
+    Ok(())
+}
+
+/// Valide la VALEUR d'une spec (type + langue + unicité). ERREUR APRÈS STATUT.
+fn validate_change_spec_value(spec: &str, change_type: ChangeType, prop_table: &[Property], sem_table: &std::collections::HashMap<&'static str, (bool, bool)>) -> Result<()> {
+    if change_type == ChangeType::Delete {
+        return Ok(()); // pas de valeur à valider pour delete
+    } else {
+        // Pour add/set, le spec est "name=value"
+        let parts: Vec<&str> = spec.splitn(2, '=').collect();
+        if parts.len() != 2 {
+            return Err(anyhow::anyhow!("Invalid change spec (missing value) in '{}'.", spec));
+        }
+
+        let name = parts[0];
+        let value = parts[1];
+
+        // Gérer les langues spéciales
+        if name == "language" || name == "language-ietf" {
+            // Valider la langue BCP 47
+            if let Err(e) = validate_language_code(value) {
+                return Err(anyhow::anyhow!("Invalid change spec (invalid language tag '{}': {}) in '-s {}={}'.", value, e, name, value));
+            }
+            return Ok(());
+        }
+
+        // Trouver la propriété
+        let actual = actual_name(name);
+        let prop = prop_table.iter().find(|p| p.name == actual);
+        if prop.is_none() {
+            let spec_str = if change_type == ChangeType::Add { format!("--add {}", spec) } else { format!("--set {}", spec) };
+            return Err(anyhow::anyhow!("The name '{}' is not a valid property name for the current edit specification in '{}'.", name, spec_str));
+        }
+
+        // Vérifier l'unicité pour --add
+        if change_type == ChangeType::Add {
+            if let Some(&(unique, _mandatory)) = sem_table.get(name) {
+                if unique {
+                    // Pour l'instant, on utilise une heuristique simple :
+                    // Si la même propriété apparaît deux fois dans les specs, refuser
+                    // TODO: Vérifier réellement si l'élément existe déjà dans le fichier
+                    // NOTE: L'oracle refuse la deuxième occurrence, pas la première
+                    // Pour l'instant, on laisse passer ; la vérification réelle se fera dans edit_file
+                }
+            }
+        }
+
+        // Valider la valeur selon le type
+        let prop = prop.unwrap();
+        if let Err(e) = validate_value(prop, value) {
+            let spec_str = if change_type == ChangeType::Add { format!("--add {}", spec) } else { format!("--set {}", spec) };
+            return Err(anyhow::anyhow!("The property value is not a valid {} in '{}'. The file has not been modified.", e, spec_str));
+        }
+    }
+
+    Ok(())
+}
+
+/// Valide une valeur selon le type de propriété.
+fn validate_value(prop: &Property, value: &str) -> Result<()> {
+    match prop.ptype {
+        EbmlType::UInt => {
+            value.trim().parse::<u64>().map_err(|_| anyhow::anyhow!("unsigned integer"))?;
+        }
+        EbmlType::Bool => {
+            let lower = value.trim().to_lowercase();
+            if !matches!(lower.as_str(), "0" | "1" | "false" | "true" | "no" | "yes" | "off" | "on") {
+                return Err(anyhow::anyhow!("boolean"));
+            }
+        }
+        EbmlType::Float => {
+            value.trim().parse::<f64>().map_err(|_| anyhow::anyhow!("floating point number"))?;
+        }
+        EbmlType::String | EbmlType::UString => {
+            // Pas de validation pour les chaînes
+        }
+        EbmlType::Binary => {
+            // Doit être en hexadécimal
+            if value.len() % 2 != 0 {
+                return Err(anyhow::anyhow!("binary spec"));
+            }
+            for (i, c) in value.chars().enumerate() {
+                if !c.is_ascii_hexdigit() {
+                    return Err(anyhow::anyhow!("binary spec"));
+                }
+            }
+        }
+        EbmlType::Int => {
+            value.trim().parse::<i64>().map_err(|_| anyhow::anyhow!("signed integer"))?;
+        }
+        EbmlType::Date => {
+            // TODO: valider le format ISO 8601
+        }
+    }
+
+    Ok(())
 }

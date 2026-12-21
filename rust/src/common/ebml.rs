@@ -14,7 +14,7 @@
 //!     Ex. taille 0 -> [0x80] (7 bits de données nuls), taille 128 -> [0x40, 0x80].
 
 use anyhow::{bail, Result};
-use std::io::Read;
+use std::io::{Read, Seek};
 
 /// Un élément EBML brut lu depuis le flux.
 #[derive(Debug, Clone)]
@@ -31,6 +31,14 @@ pub struct RawElement {
 /// Lecteur d'éléments EBML depuis n'importe quel `Read`.
 pub struct EbmlReader<R: Read> {
     inner: R,
+}
+
+impl<R: Read + Seek> EbmlReader<R> {
+    /// Retourne la position actuelle du curseur.
+    #[allow(dead_code)]
+    pub fn position(&mut self) -> u64 {
+        self.inner.stream_position().unwrap_or(0)
+    }
 }
 
 impl<R: Read> EbmlReader<R> {
@@ -262,3 +270,17 @@ mod tests {
         out
     }
 }
+
+#[cfg(test)]
+mod tests_debug {
+    use super::*;
+    #[test]
+    fn test_segment_size_decode() {
+        // La VINT du segment du sample: 01 00 00 00 01 0a 01 ef (8 octets)
+        let bytes = [0x01u8, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x01, 0xef];
+        let decoded = decode_vint_data(&bytes);
+        println!("decoded segment size: {}", decoded);
+        assert_eq!(decoded, 17433071);
+    }
+}
+
