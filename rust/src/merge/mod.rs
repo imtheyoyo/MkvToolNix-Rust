@@ -100,6 +100,22 @@ pub struct MergeArgs {
     /// Charset pour un fichier de chapitres simple (mkvmerge : --chapter-charset).
     #[arg(long = "chapter-charset")]
     pub chapter_charset: Option<String>,
+
+    /// Langue par défaut pour toutes les pistes (mkvmerge : --default-language).
+    #[arg(long = "default-language")]
+    pub default_language: Option<String>,
+
+    /// Date de création (mkvmerge : --date).
+    #[arg(long = "date")]
+    pub date: Option<String>,
+
+    /// Désactiver le lacing (mkvmerge : --disable-lacing).
+    #[arg(long = "disable-lacing")]
+    pub disable_lacing: bool,
+
+    /// Sortie déterministe (mkvmerge : --deterministic).
+    #[arg(long = "deterministic")]
+    pub deterministic: bool,
 }
 
 pub fn run(args: MergeArgs) -> Result<()> {
