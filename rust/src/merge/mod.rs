@@ -280,8 +280,8 @@ fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inpu
     if let Some(first_input) = inputs.first() {
         crate::common::matroska::stream_clusters(first_input, |cluster_data| {
             // cluster_data = contenu du Cluster (Timestamp + frames).
-            let (timecode, frames) = split_cluster(&cluster_data)?;
-            writer.write_cluster(timecode, frames)
+            // On recopie le contenu tel quel (sans split_cluster qui perd les SimpleBlocks).
+            writer.write_cluster_raw(&cluster_data)
         })?;
     }
 
@@ -681,26 +681,40 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     // Streamer les clusters du premier fichier d'entrée.
     if let Some(first_input) = args.inputs.first() {
         crate::common::matroska::stream_clusters(first_input, |cluster_data| {
-            let (timecode, frames) = split_cluster(&cluster_data)?;
+            // cluster_data = contenu du Cluster (Timestamp + frames).
+            // On recopie le contenu tel quel (sans split_cluster qui perd les SimpleBlocks).
             
             // Initialiser le premier écrivain si nécessaire.
             if current_writer.is_none() {
                 current_writer = Some(create_split_file(&args.output, file_num)?);
-                first_timestamp_in_file = Some(timecode);
+                first_timestamp_in_file = Some(0); // TODO: extraire le timecode
             }
 
-            // Vérifier si on doit découper maintenant.
+            // Écrire le cluster dans le fichier actuel.
+            if let Some(ref mut writer) = current_writer {
+                writer.write_cluster_raw(&cluster_data)?;
+                bytes_in_current_file += cluster_data.len() as u64 + 20; // Approximation de la taille du cluster.
+                // Compter les frames vidéo dans ce cluster (pour le split par durée).
+                let avc_frames = count_avc_frames_in_cluster(&cluster_data);
+                frame_count += avc_frames;
+            }
+
+            // Vérifier si on doit découper APRÈS avoir écrit le cluster.
+            // L'oracle utilise packet->assigned_timestamp = frameno * m_default_duration + displacement.
+            // On approxime avec frame_count * default_duration (ns).
             let mut should_split = false;
             if let Some(ref points) = split_points {
                 for point in points {
                     match point {
                         SplitPoint::Duration(ns) => {
-                            // Logique de l'oracle : packet.assigned_timestamp = m_frameno * m_default_duration + displacement.
-                            // On approxime avec frame_count * default_duration (ns).
-                            // NOTE : frame_count compte les BLOCKS, pas les frames réelles du codec.
                             if default_duration > 0 {
-                                let current_ts_ns = (frame_count as i64) * default_duration;
-                                if current_ts_ns >= *ns {
+                                // L'oracle split quand assigned_timestamp >= first_timestamp + duration.
+                                // assigned_timestamp = frameno * default_duration + displacement.
+                                // On approxime avec frame_count * default_duration.
+                                // Mais frame_count a déjà été incrémenté pour le cluster courant,
+                                // donc on utilise (frame_count - 1) pour le timestamp du DERNIER block écrit.
+                                let last_ts_ns = ((frame_count as i64) - 1) * default_duration;
+                                if last_ts_ns >= *ns {
                                     should_split = true;
                                     break;
                                 }
@@ -733,23 +747,9 @@ fn run_split(args: &MergeArgs) -> Result<()> {
                 // Créer le fichier suivant.
                 file_num += 1;
                 current_writer = Some(create_split_file(&args.output, file_num)?);
-                first_timestamp_in_file = Some(timecode);
+                first_timestamp_in_file = Some(0); // TODO: extraire le timecode
                 bytes_in_current_file = 0;
                 frame_count = 0;
-            }
-
-            // Écrire le cluster dans le fichier actuel.
-            if let Some(ref mut writer) = current_writer {
-                writer.write_cluster(timecode, frames)?;
-                bytes_in_current_file += frames.len() as u64 + 20; // Approximation de la taille du cluster.
-                // Compter les frames vidéo AVC dans ce cluster (pour le split par durée).
-                // On doit extraire les données vidéo des SimpleBlocks d'abord.
-                // NOTE : les données vidéo dans les SimpleBlocks sont en format AVCC length-prefix.
-                // count_avc_frames_in_cluster désentrelace les blocks et compte les frames.
-                // LIMITATION : le décodage du track number VINT dans les SimpleBlocks est imparfait ;
-                // un parseur AVC complet serait nécessaire pour un comptage fidèle.
-                let avc_frames = count_avc_frames_in_cluster(frames);
-                frame_count += avc_frames;
             }
 
             Ok(())
@@ -772,62 +772,35 @@ fn run_split(args: &MergeArgs) -> Result<()> {
 /// Parse les SimpleBlocks (0xA3) et BlockGroup (0xA0)/Block (0xA1), puis compte
 /// les frames AVC (NAL type 1 ou 5) dans les données vidéo de chaque block.
 fn count_avc_frames_in_cluster(cluster_data: &[u8]) -> u64 {
-    let mut total_frames = 0u64;
-    let mut i = 0;
-    while i < cluster_data.len() {
-        // Lire l'ID (VINT).
-        let b = cluster_data[i];
-        if b == 0 { break; }
-        let zeros = b.leading_zeros();
-        let id_len = (zeros + 1) as usize;
-        if i + id_len > cluster_data.len() { break; }
-        // Décoder l'ID.
-        let mut id = 0u64;
-        for j in 0..id_len {
-            id = (id << 8) | cluster_data[i + j] as u64;
-        }
-        i += id_len;
-        if i >= cluster_data.len() { break; }
-        // Taille VINT.
-        let tb = cluster_data[i];
-        let tzeros = tb.leading_zeros();
-        let tlen = (tzeros + 1) as usize;
-        i += tlen;
-        if i > cluster_data.len() { break; }
-        // Décoder la taille.
-        let mut size = 0u64;
-        for j in 0..tlen {
-            size = (size << 8) | cluster_data[i - tlen + j] as u64;
-        }
-        let data_bits = (tlen as u32 * 8 - 1);
-        let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
-        size &= mask;
-
+    // Compter les SimpleBlocks (ID 0xA3) : chaque SimpleBlock = 1 frame vidéo.
+    // On réutilise le parser EBML du projet (read_element_id / read_element_size)
+    // qui gère correctement le marqueur VINT (RFC 8794).
+    let mut reader = crate::common::ebml::EbmlReader::new(cluster_data);
+    let mut count = 0u64;
+    loop {
+        let id = match reader.read_element_id() {
+            Ok(id) => id,
+            Err(_) => break,
+        };
+        let (size, _unknown) = match reader.read_element_size() {
+            Ok(v) => v,
+            Err(_) => break,
+        };
         if id == 0xA3 {
-            // SimpleBlock : track number (VINT), timecode (int16 BE), flags (octet), puis données vidéo.
-            // Parser le track number (VINT) correctement.
-            let mut p = i;
-            if p >= cluster_data.len() { break; }
-            let tb = cluster_data[p];
-            let tzeros = tb.leading_zeros();
-            let tlen = (tzeros + 1) as usize;
-            p += tlen;
-            // Timecode (2 octets BE) + flags (1 octet) = 3 octets.
-            p += 3;
-            if p < cluster_data.len() {
-                let end = (p + size.min((cluster_data.len() - p) as u64) as usize).min(cluster_data.len());
-                let video_data = &cluster_data[p..end];
-                total_frames += count_avc_frames(video_data);
+            count += 1;
+        }
+        // Pour un élément maître (SimpleBlock ne l'est pas ici), on saute les sous-éléments.
+        // SimpleBlock est un élément binaire : on saute `size` octets de contenu.
+        if size > 0 {
+            // read_data consomme size octets ; on les jette.
+            if reader.read_data(size).is_err() {
+                break;
             }
         }
-        // Passer les données.
-        i += size as usize;
     }
-    total_frames
+    count
 }
 
-/// Remplace les motifs de template printf (%d, %03d, %02d, etc.) par le numéro de fichier.
-/// Comme l'oracle mkvmerge : %d -> numéro sans padding, %03d -> padding à 3 chiffres, etc.
 fn replace_printf_template(template: &str, file_num: u64) -> String {
     let mut result = String::new();
     let mut chars = template.chars().peekable();

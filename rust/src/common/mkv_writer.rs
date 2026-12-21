@@ -104,6 +104,12 @@ impl<W: Write + Seek> MkvWriter<W> {
         Ok(())
     }
 
+    /// Écrit un cluster entier (contenu tel quel depuis le fichier source).
+    pub fn write_cluster_raw(&mut self, cluster_content: &[u8]) -> Result<()> {
+        write_element(&mut self.w, CLUSTER_ID, cluster_content)?;
+        Ok(())
+    }
+
     /// Finalise : patche la taille réelle du Segment (8 octets, big-endian,
     /// marqueur au bit 56) à sa position, puis vide le buffer.
     pub fn finish(&mut self) -> Result<()> {

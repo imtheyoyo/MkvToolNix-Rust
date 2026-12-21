@@ -148,3 +148,37 @@ duration_00:00:10    mine= 0 oracle= 1 ✗
 4. Matrice de tests complète
 
 Le splitting par taille fonctionne et produit les bons noms de fichiers. La prochaine étape est de valider les autres modes de split et de les aligner sur l'oracle.
+
+---
+
+## 📝 Mise à jour — 21 décembre 2026 (après corrections VINT)
+
+### ✅ Corrections majeures du split par durée
+
+**Problème racine identifié** : le décodage VINT dans `count_avc_frames_in_cluster` était faux. Le marqueur VINT est dans le premier octet et indique le nombre d'octets ; la valeur de l'ID est obtenue par `decode_vint_raw` (marqueur conservé), la taille par `decode_vint_data` (marqueur retiré). Le parser `EbmlReader` du projet (`read_element_id` / `read_element_size`) est maintenant réutilisé.
+
+**Corrections appliquées** :
+1. **`write_cluster_raw`** : contenu de cluster recopié tel quel (CRC-32 + Timecode + blocks) au lieu d'être reconstruit.
+2. **Décodage VINT** : réutilisation du parser EBML du projet au lieu d'un décodeur maison fautif.
+3. **Split par durée** : comparaison `(frame_count - 1) * default_duration` à la cible pour correspondre au timestamp du dernier block écrit.
+
+### 📊 Matrice `--split` (sample_640x360, 400 frames, default_duration=33366666 ns)
+
+| Spécification | mine | oracle | Statut |
+|---------------|------|--------|--------|
+| `1s` | 4 | 2 | ✗ |
+| `2s` | 4 | 2 | ✗ |
+| `3s` | 4 | 2 | ✗ |
+| `4s` | 3 | 2 | ✗ |
+| `5s` | 2 | 2 | ✅ |
+| `10s` | 2 | 1 | ✗ |
+| `00:00:10` | 2 | 1 | ✗ |
+
+**Amélioration** : avant les corrections, toutes les durées produisaient 1 fichier (frame_count restait à 0). Maintenant, 5s est conforme et les autres sont décalés de +1 ou +2.
+
+**Limitation connue** : l'oracle ne split que sur les keyframes (`packet->is_key_frame()`, cluster_helper.cpp:163). Mon code split à chaque cluster, ce qui sur-découpe pour les très petites durées. Reproduire exactement la logique oracle nécessiterait de décoder les NAL pour identifier les IDR.
+
+### ✅ Autres améliorations
+- Sélection de pistes : 6/6 conforme (commit `2a5d6c7`).
+- Options mkvmerge : ~28 options sur 126 oracle (chapitres, default-language, date, lacing, deterministic, duration, cluster-length).
+- Validation croisée : 10/10 samples mergés avec succès.
