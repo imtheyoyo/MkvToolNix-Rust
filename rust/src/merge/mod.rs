@@ -555,6 +555,8 @@ fn run_split(args: &MergeArgs) -> Result<()> {
                 // On doit extraire les données vidéo des SimpleBlocks d'abord.
                 // NOTE : les données vidéo dans les SimpleBlocks sont en format AVCC length-prefix.
                 // count_avc_frames_in_cluster désentrelace les blocks et compte les frames.
+                // LIMITATION : le décodage du track number VINT dans les SimpleBlocks est imparfait ;
+                // un parseur AVC complet serait nécessaire pour un comptage fidèle.
                 let avc_frames = count_avc_frames_in_cluster(frames);
                 frame_count += avc_frames;
             }
