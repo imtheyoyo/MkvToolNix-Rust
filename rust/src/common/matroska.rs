@@ -93,6 +93,53 @@ where
     stream_clusters_recursive(&mut reader, &mut f)
 }
 
+/// Comme stream_clusters mais expose la progression (0-100) via un callback supplémentaire.
+pub fn stream_clusters_with_pos<F, G>(path: &Path, mut f: F, mut on_progress: G) -> Result<()>
+where
+    F: FnMut(Vec<u8>) -> Result<()>,
+    G: FnMut(u64),
+{
+    let mut reader = open_reader(path)?;
+    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    stream_clusters_recursive_pos(&mut reader, &mut f, &mut on_progress, file_size)
+}
+
+fn stream_clusters_recursive_pos<R: std::io::Read + std::io::Seek, F, G>(reader: &mut EbmlReader<R>, f: &mut F, on_progress: &mut G, file_size: u64) -> Result<()>
+where
+    F: FnMut(Vec<u8>) -> Result<()>,
+    G: FnMut(u64),
+{
+    loop {
+        let id = match reader.read_element_id() {
+            Ok(id) => id,
+            Err(_) => return Ok(()),
+        };
+        let (size, _unknown) = reader.read_element_size()?;
+        if id == CLUSTER_ID {
+            // Progression : position APRÈS lecture du cluster comme le vrai
+            // tracks.cpp:499 (getFilePointer() après read_next_cluster — le pointeur
+            // est alors en fin de contenu du cluster).
+            let pos = if file_size > 0 {
+                let read_pos = reader.position();
+                read_pos * 100 / file_size
+            } else {
+                0
+            };
+            on_progress(pos);
+            let data = reader.read_data(size)?;
+            f(data)?;
+        } else if is_master_element(id) {
+            // Récursion dans les maîtres (Segment, Tracks, etc.) pour trouver les Clusters.
+            let data = reader.read_data(size)?;
+            let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+            stream_clusters_recursive_pos(&mut sub, f, on_progress, file_size)?;
+        } else {
+            // Élément simple : ignorer.
+            let _ = reader.read_data(size)?;
+        }
+    }
+}
+
 fn stream_clusters_recursive<R: std::io::Read, F>(reader: &mut EbmlReader<R>, f: &mut F) -> Result<()>
 where
     F: FnMut(Vec<u8>) -> Result<()>,

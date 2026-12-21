@@ -292,7 +292,7 @@ fn count_tags(file_path: &std::path::Path) -> Result<(u64, Vec<u64>)> {
 }
 
 /// Convertit un CodecID Matroska en nom lisible (comme mkvmerge --identify).
-fn codec_id_to_name(codec_id: &str) -> &str {
+pub fn codec_id_to_name(codec_id: &str) -> &str {
     match codec_id {
         "V_MPEG4/ISO/AVC" => "AVC/H.264/MPEG-4p10",
         "V_MPEGH/ISO/HEVC" => "HEVC/H.265",

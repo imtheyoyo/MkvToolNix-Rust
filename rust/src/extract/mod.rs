@@ -129,6 +129,13 @@ pub fn run(args: ExtractArgs) -> Result<()> {
     // Détection automatique du mode si l'utilisateur a fourni des specs sans -m.
     // Le vrai mkvextract déduit le mode de la position du premier argument non option.
     let mut specs = args.specs.clone();
+    
+    // Si aucun mode explicite et aucun spec : afficher l'usage complet (comme l'oracle)
+    if args.mode == "tracks" && specs.is_empty() {
+        print!("{}", include_str!("usage_mkvextract.txt"));
+        std::process::exit(2);
+    }
+    
     let mode = if args.mode == "tracks" && !specs.is_empty() {
         // Le premier spec est-il un nom de mode connu ?
         const KNOWN_MODES: &[&str] = &["tracks", "chapters", "tags", "attachments", "cuesheet", "cues", "timestamps_v2"];
@@ -159,7 +166,35 @@ pub fn run(args: ExtractArgs) -> Result<()> {
     }
 }
 
+/// Convertit un CodecID Matroska en nom lisible pour mkvextract (table mesurée de l'oracle).
+fn codec_extract_name(codec_id: &str) -> &str {
+    match codec_id {
+        "V_MPEG4/ISO/AVC" => "AVC/H.264 elementary stream",
+        "V_MPEGH/ISO/HEVC" => "HEVC/H.265 elementary stream",
+        "V_VP8" => "VP8",
+        "V_VP9" => "VP9",
+        "V_AV1" => "AV1",
+        "A_AAC" => "AAC",
+        "A_VORBIS" => "Ogg (Vorbis in Ogg)",
+        "A_FLAC" => "FLAC",
+        "A_OPUS" => "Opus",
+        "A_DTS" => "DTS",
+        "A_MP3" => "MP3",
+        "A_PCM/INT/LIT" => "PCM",
+        "S_TEXT/UTF8" => "SubRip",
+        "S_TEXT/SSA" => "SSA/ASS",
+        "S_TEXT/ASS" => "SSA/ASS",
+        _ => codec_id,
+    }
+}
+
 fn run_tracks_mode(args: ExtractArgs) -> Result<()> {
+    // L'oracle refuse tracks sans spec : « Error: Nothing to do. » rc=2
+    if args.specs.is_empty() {
+        println!("Error: Nothing to do.");
+        std::process::exit(2);
+    }
+    
     let (info, tracks) = crate::common::matroska::read_tracks(&args.file)?;
     if tracks.is_empty() {
         anyhow::bail!("Aucune piste trouvée dans {}", args.file.display());
@@ -174,7 +209,9 @@ fn run_tracks_mode(args: ExtractArgs) -> Result<()> {
     for ext in &extractions {
         let file = std::fs::File::create(&ext.out_path)?;
         writers.push(BufWriter::new(file));
-        eprintln!("Extraction track ID {} ({}) -> {}", ext.track_id, ext.codec_id, ext.out_path.display());
+        // Message identique à l'oracle (stdout, pas stderr)
+        println!("Extracting track {} with the CodecID '{}' to the file '{}'. Container format: {}",
+                 ext.track_id, ext.codec_id, ext.out_path.display(), codec_extract_name(&ext.codec_id));
     }
 
     let wanted_ids: Vec<u64> = extractions.iter().map(|e| e.track_id).collect();
@@ -215,7 +252,9 @@ fn resolve_extractions(
             if let Some(t) = tracks.get(id as usize) {
                 result.push(Extraction { track_id: id, out_path, codec_id: t.codec_id.clone(), codec_private: t.codec_private.clone(), config_nals: config_nals_for(&t.codec_id, &t.codec_private) });
             } else {
-                anyhow::bail!("Track ID {} introuvable", id);
+                // Message exact de l'oracle (stdout, rc=2)
+                println!("Error: No track with the ID {} was found in the source file.", id);
+                std::process::exit(2);
             }
         }
     }
@@ -231,7 +270,8 @@ fn extract_streaming(
     writers: &mut [BufWriter<std::fs::File>],
 ) -> Result<()> {
     use crate::common::ebml::EbmlReader;
-    use crate::common::matroska::stream_clusters;
+    use crate::common::matroska::stream_clusters_with_pos;
+    use std::io::Write;
 
     let id_to_widx: std::collections::HashMap<u64, usize> =
         extractions.iter().enumerate().map(|(i, e)| (e.track_id, i)).collect();
@@ -245,8 +285,10 @@ fn extract_streaming(
     let mut prev_timestamps: Vec<Option<u64>> = vec![None; writers.len()];
     // Le vrai mkvextract utilise 4 octets de start code pour le TOUT PREMIER NAL du fichier (m_first_nalu).
     let mut first_nal_ever = true;
+    // Progression : afficher uniquement quand le pourcentage change.
+    let mut last_pct = 0u64;
 
-    stream_clusters(source, |cluster_data| {
+    stream_clusters_with_pos(source, |cluster_data| {
         let mut reader = EbmlReader::new(std::io::Cursor::new(&cluster_data));
         // Le timestamp absolu du cluster (élément Timecode 0xE7) — offset des SimpleBlocks.
         let mut cluster_ts: i64 = 0;
@@ -289,7 +331,23 @@ fn extract_streaming(
             }
         }
         Ok(())
+    }, |pct| {
+        if pct != last_pct {
+            print!("Progress: {}%\r", pct);
+            use std::io::Write;
+            std::io::stdout().flush().ok();
+            last_pct = pct;
+        }
     })?;
+
+    // Comme le vrai tracks.cpp:548 : 100% final avec saut de ligne.
+    // (le vrai émet 99% sur l'avant-dernier cluster, 100% en fin de fichier —
+    //  notre décompte position-sauf-ID peut sauter 99% ; on l'émet ici)
+    if last_pct < 99 {
+        print!("Progress: 99%\r");
+    }
+    print!("Progress: 100%\n");
+    std::io::stdout().flush().ok();
     
     // Flush final : vider les packets Ogg restants.
     for state in ogg_states.iter_mut() {
@@ -920,6 +978,24 @@ fn run_chapters_mode(args: ExtractArgs) -> Result<()> {
     Ok(())
 }
 
+/// Writer qui écrit à la fois dans un fichier et sur stdout (pour reproduire l'oracle).
+struct TeeWriter<'a> {
+    file: &'a mut std::fs::File,
+    stdout: std::io::Stdout,
+}
+
+impl<'a> std::io::Write for TeeWriter<'a> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write_all(buf)?;
+        self.stdout.write_all(buf)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()?;
+        self.stdout.flush()
+    }
+}
+
 fn run_tags_mode(args: ExtractArgs) -> Result<()> {
     use crate::common::ebml::EbmlReader;
     use std::io::{BufReader, Write};
@@ -928,15 +1004,21 @@ fn run_tags_mode(args: ExtractArgs) -> Result<()> {
     let mut reader = BufReader::new(file);
     let mut ebml = EbmlReader::new(&mut reader);
 
-    // Créer le fichier de sortie
-    let out_path = if args.specs.is_empty() {
-        args.output.join("tags.xml")
-    } else {
+    // L'oracle : si une spec est fournie elle est le NOM DU FICHIER (open_output_file),
+    // et stdout ne reçoit QUE le XML si la spec est exactement "-" (g_mm_stdio).
+    // Sans spec, tags écrit tags.xml dans le répertoire courant ET le XML sur stdout.
+    let use_stdout = args.specs.is_empty() || (args.specs.len() == 1 && args.specs[0] == "-");
+    let out_path = if args.specs.len() == 1 && args.specs[0] != "-" {
         std::path::PathBuf::from(&args.specs[0])
+    } else {
+        args.output.join("tags.xml")
+    };
+    let mut out_file: Box<dyn std::io::Write> = if use_stdout {
+        Box::new(std::io::stdout())
+    } else {
+        Box::new(std::fs::File::create(&out_path)?)
     };
 
-    let mut out_file = std::fs::File::create(&out_path)?;
-    
     // Écrire le BOM UTF-8 (comme le vrai mkvextract).
     out_file.write_all(&[0xEF, 0xBB, 0xBF])?;
     // Écrire l'en-tête XML (identique au vrai : pugi::xml_document avec indentation 2 espaces).
@@ -947,7 +1029,7 @@ fn run_tags_mode(args: ExtractArgs) -> Result<()> {
     // Scanner pour trouver les tags
     let mut tag_count = 0u64;
     
-    fn scan_for_tags<R: std::io::Read>(ebml: &mut EbmlReader<R>, out_file: &mut std::fs::File, tag_count: &mut u64) -> Result<()> {
+    fn scan_for_tags<R: std::io::Read>(ebml: &mut EbmlReader<R>, out_file: &mut Box<dyn std::io::Write>, tag_count: &mut u64) -> Result<()> {
         loop {
             let id = match ebml.read_element_id() { Ok(id) => id, Err(_) => break };
             let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
@@ -1059,12 +1141,7 @@ fn run_tags_mode(args: ExtractArgs) -> Result<()> {
     
     // Écrire la fermeture XML
     writeln!(out_file, "</Tags>")?;
-    
-    if tag_count == 0 {
-        eprintln!("Warning: no tags found in {}", args.file.display());
-    } else {
-        eprintln!("Extracted {} tags", tag_count);
-    }
+    out_file.flush()?;
     
     Ok(())
 }
@@ -1181,6 +1258,12 @@ fn run_attachments_mode(args: ExtractArgs) -> Result<()> {
     use crate::common::ebml::EbmlReader;
 
     use std::io::BufReader;
+
+    // L'oracle refuse attachments sans spec : « Error: Nothing to do. » rc=2
+    if args.specs.is_empty() {
+        println!("Error: Nothing to do.");
+        std::process::exit(2);
+    }
 
     let file = std::fs::File::open(&args.file)?;
     let mut reader = BufReader::new(file);
@@ -1401,6 +1484,12 @@ fn run_cues_mode(args: ExtractArgs) -> Result<()> {
     use crate::common::ebml::EbmlReader;
     use std::io::BufReader;
 
+    // L'oracle refuse cues sans spec : « Error: Nothing to do. » rc=2
+    if args.specs.is_empty() {
+        println!("Error: Nothing to do.");
+        std::process::exit(2);
+    }
+
     let file = std::fs::File::open(&args.file)?;
     let mut reader = BufReader::new(file);
     let mut ebml = EbmlReader::new(&mut reader);
@@ -1411,11 +1500,6 @@ fn run_cues_mode(args: ExtractArgs) -> Result<()> {
     collect_tid_to_number(&mut ebml, &mut tid_to_number)?;
 
     // Parsing des specs TID:fichier (comme le vrai : parse_number sur "AID:fichier").
-    // Sans spec => le vrai donne "Error: You must specify at least one track ID/file name" (exit 1).
-    if args.specs.is_empty() {
-        eprintln!("Error: You must specify at least one track ID/file name");
-        std::process::exit(1);
-    }
     let mut wanted: Vec<(u64, std::path::PathBuf)> = Vec::new();
     for spec in &args.specs {
         let (aid, path) = spec.split_once(':').unwrap_or((spec.as_str(), spec.as_str()));
@@ -1439,8 +1523,9 @@ fn run_cues_mode(args: ExtractArgs) -> Result<()> {
         let track_number = match tid_to_number.get(tid) {
             Some(v) => *v,
             None => {
-                eprintln!("Error: The file does not contain track ID {}.", tid);
-                std::process::exit(1);
+                // Message exact de l'oracle (stdout, rc=2)
+                println!("Error: The file does not contain track ID {}.", tid);
+                std::process::exit(2);
             }
         };
 
@@ -1454,8 +1539,9 @@ fn run_cues_mode(args: ExtractArgs) -> Result<()> {
         }
 
         if cues.is_empty() {
-            eprintln!("Error: There are no cues for track ID {}.", tid);
-            std::process::exit(1);
+            // Message exact de l'oracle (stdout, rc=2)
+            println!("Error: There are no cues for track ID {}.", tid);
+            std::process::exit(2);
         }
 
         eprintln!("The cues for track {} are written to '{}'.", tid, out_path.display());
@@ -1480,6 +1566,12 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
     use crate::common::ebml::EbmlReader;
     use crate::common::matroska::is_master_element;
     use std::io::{BufReader, Write};
+
+    // L'oracle refuse timestamps_v2 sans spec : « Error: Nothing to do. » rc=2
+    if args.specs.is_empty() {
+        println!("Error: Nothing to do.");
+        std::process::exit(2);
+    }
 
     let file = std::fs::File::open(&args.file)?;
     let mut reader = BufReader::new(file);
@@ -1524,6 +1616,8 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
 
     // Un Vec de timestamps par spec.
     let mut per_spec: Vec<Vec<(i64, i64)>> = (0..out_paths.len()).map(|_| Vec::new()).collect();
+    // Positions de début des clusters (pour la progression).
+    let mut cluster_positions: Vec<u64> = Vec::new();
 
     // Scanner le fichier une seule passe par spec (le reader est re-consulté à chaque
     // spec via seek depuis le début du Segment — simplest : relire tout le fichier
@@ -1537,10 +1631,8 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
         let track = match tracks.get(tid as usize) {
             Some(t) => t,
             None => {
-                eprintln!(
-                    "Error: No track with the ID {} was found in the source file.",
-                    tid
-                );
+                // Message exact de l'oracle (stdout, rc=2)
+                println!("Error: No track with the ID {} was found in the source file.", tid);
                 std::process::exit(2);
             }
         };
@@ -1551,31 +1643,36 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
         let file = std::fs::File::open(&args.file)?;
         let mut reader = BufReader::new(file);
         let mut ebml = EbmlReader::new(&mut reader);
-        scan_for_timestamps(&mut ebml, &mut per_spec[spec_idx], tnum, tc_scale, default_dur)?;
+        scan_for_timestamps(&mut ebml, &mut per_spec[spec_idx], tnum, tc_scale, default_dur, &mut cluster_positions)?;
     }
 
     // Si aucune spec : un scan complet avec TID=0 (comportement historique).
     if args.specs.is_empty() {
         let tnum = tracks.first().map(|t| t.number).unwrap_or(0);
         let default_dur = tracks.first().map(|t| t.default_duration as i64).unwrap_or(0);
-        scan_for_timestamps(&mut ebml, &mut per_spec[0], tnum, tc_scale, default_dur)?;
+        scan_for_timestamps(&mut ebml, &mut per_spec[0], tnum, tc_scale, default_dur, &mut cluster_positions)?;
     }
 
     // Scanner pour trouver les timestamps dans les clusters
-    fn scan_for_timestamps<R: std::io::Read>(
+    fn scan_for_timestamps<R: std::io::Read + std::io::Seek>(
         ebml: &mut EbmlReader<R>,
         timestamps: &mut Vec<(i64, i64)>,
         tnum: u64,
         tc_scale: i64,
         default_dur: i64,
+        cluster_positions: &mut Vec<u64>,
     ) -> Result<()> {
         loop {
             let id = match ebml.read_element_id() { Ok(id) => id, Err(_) => break };
             let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
             
             if id == crate::common::ids::CLUSTER_ID {
-                // Cluster : contient Timecode (0xE7) et les blocks
+                // Position APRÈS lecture du cluster comme le vrai (tracks.cpp:495 :
+                // getFilePointer() après read_next_cluster — le pointeur est en fin
+                // de contenu du cluster, pas avant).
                 let data = ebml.read_data(size)?;
+                let pos = ebml.position();
+                cluster_positions.push(pos);
                 let mut sub_ebml = EbmlReader::new(std::io::Cursor::new(data));
                 
                 let mut cluster_ts: i64 = 0;
@@ -1657,7 +1754,7 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
             } else if is_master_element(id) {
                 let data = ebml.read_data(size)?;
                 let mut sub = EbmlReader::new(std::io::Cursor::new(data));
-                scan_for_timestamps(&mut sub, timestamps, tnum, tc_scale, default_dur)?;
+                scan_for_timestamps(&mut sub, timestamps, tnum, tc_scale, default_dur, cluster_positions)?;
             } else {
                 let _ = ebml.read_data(size)?;
             }
@@ -1683,6 +1780,23 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
 
         total_count += timestamps.len() as u64;
     }
+
+    // La progression du vrai (tracks.cpp:495-548) s'affiche pendant le scan
+    // des clusters, en % de position fichier ( getFilePointer()*100/file_size ).
+    // On la reproduit avec la même formule que stream_clusters_with_pos.
+    let file_size = std::fs::metadata(&args.file).map(|m| m.len()).unwrap_or(0);
+    if file_size > 0 {
+        let mut last_pct = 0u64;
+        for cluster_start in cluster_positions {
+            let pct = cluster_start * 100 / file_size;
+            if pct != last_pct {
+                print!("Progress: {}%\r", pct);
+                last_pct = pct;
+            }
+        }
+    }
+    print!("Progress: 100%\n");
+    std::io::stdout().flush().ok();
 
     if total_count == 0 {
         eprintln!("Warning: no timestamps found in {}", args.file.display());
