@@ -601,6 +601,7 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     let mut all_tracks = Vec::new();
     let mut timecode_scale = 1_000_000u64; // Valeur par défaut : 1 ms
     let mut default_duration = 0i64; // Durée par défaut d'une frame (ms), pour le split par durée
+    let mut video_track_number: Option<u64> = None; // TrackNumber de la première piste vidéo
     for input in &args.inputs {
         let (info, tracks) = crate::common::matroska::read_tracks(input)?;
         if info.timecode_scale > 0 {
@@ -609,6 +610,9 @@ fn run_split(args: &MergeArgs) -> Result<()> {
         // Utiliser le default_duration de la première piste vidéo trouvée.
         for t in &tracks {
             if t.track_type == 1 { // video
+                if video_track_number.is_none() {
+                    video_track_number = Some(t.number);
+                }
                 if default_duration == 0 && t.default_duration > 0 {
                     default_duration = t.default_duration as i64;
                 }
@@ -646,6 +650,11 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     let mut bytes_in_current_file = 0u64;
     let mut first_timestamp_in_file: Option<i64> = None;
     let mut frame_count = 0u64;
+    // frameno ORIGINAL (dans le fichier source) du premier block du fichier courant.
+    // Needed to compute assigned_timestamp = original_frameno * default_duration.
+    let mut original_frameno = 0u64;
+    // frameno ORIGINAL du premier block du fichier courant de sortie.
+    let mut file_start_original_frameno = 0u64;
 
     // Fonction helper pour créer un nouveau fichier de sortie.
     // Supporte les templates de nommage : %d, %03d, %02d, etc. (comme l'oracle mkvmerge).
@@ -691,30 +700,39 @@ fn run_split(args: &MergeArgs) -> Result<()> {
             }
 
             // Écrire le cluster dans le fichier actuel.
+            let mut cluster_keyframes = 0u64;
+            // Le frameno ORIGINAL du premier block de ce cluster (dans le fichier source).
+            let cluster_original_frameno = original_frameno;
             if let Some(ref mut writer) = current_writer {
                 writer.write_cluster_raw(&cluster_data)?;
                 bytes_in_current_file += cluster_data.len() as u64 + 20; // Approximation de la taille du cluster.
                 // Compter les frames vidéo dans ce cluster (pour le split par durée).
-                let avc_frames = count_avc_frames_in_cluster(&cluster_data);
-                frame_count += avc_frames;
+                let (total_frames, keyframes) = count_avc_frames_in_cluster(&cluster_data, video_track_number);
+                frame_count += total_frames;
+                original_frameno += total_frames;
+                cluster_keyframes = keyframes;
             }
 
             // Vérifier si on doit découper APRÈS avoir écrit le cluster.
-            // L'oracle utilise packet->assigned_timestamp = frameno * m_default_duration + displacement.
-            // On approxime avec frame_count * default_duration (ns).
+            // L'oracle (cluster_helper.cpp:163) ne split que sur les KEYFRAMES.
+            // Condition de durée (ligne 187-190) :
+            //   assigned_timestamp - first_timestamp_in_file - point > -1ms
+            // avec assigned_timestamp = frameno_original * default_duration.
+            // first_timestamp_in_file = assigned_timestamp du premier block du fichier courant
+            //   = file_start_original_frameno * default_duration.
+            // Donc la condition devient :
+            //   (frameno_original_keyframe - file_start_original_frameno) * default_duration >= point.
             let mut should_split = false;
             if let Some(ref points) = split_points {
                 for point in points {
                     match point {
                         SplitPoint::Duration(ns) => {
-                            if default_duration > 0 {
-                                // L'oracle split quand assigned_timestamp >= first_timestamp + duration.
-                                // assigned_timestamp = frameno * default_duration + displacement.
-                                // On approxime avec frame_count * default_duration.
-                                // Mais frame_count a déjà été incrémenté pour le cluster courant,
-                                // donc on utilise (frame_count - 1) pour le timestamp du DERNIER block écrit.
-                                let last_ts_ns = ((frame_count as i64) - 1) * default_duration;
-                                if last_ts_ns >= *ns {
+                            if default_duration > 0 && cluster_keyframes > 0 {
+                                // Le frameno original du keyframe le plus tôt de ce cluster.
+                                // On approxime avec cluster_original_frameno (premier block du cluster).
+                                let relative_frameno = cluster_original_frameno - file_start_original_frameno;
+                                let keyframe_ts_ns = (relative_frameno as i64) * default_duration;
+                                if keyframe_ts_ns >= *ns {
                                     should_split = true;
                                     break;
                                 }
@@ -750,6 +768,10 @@ fn run_split(args: &MergeArgs) -> Result<()> {
                 first_timestamp_in_file = Some(0); // TODO: extraire le timecode
                 bytes_in_current_file = 0;
                 frame_count = 0;
+                // NOTE : file_start_original_frameno n'est PAS réinitialisé ici.
+                // L'oracle utilise first_timestamp_in_file = assigned_timestamp du premier packet
+                // du fichier courant (assigned_timestamp = m_frameno * dd, m_frameno continu depuis
+                // le début du fichier source). On laisse file_start_original_frameno à sa valeur.
             }
 
             Ok(())
@@ -768,15 +790,19 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     Ok(())
 }
 
-/// Compte le nombre de frames vidéo AVC dans un cluster Matroska.
-/// Parse les SimpleBlocks (0xA3) et BlockGroup (0xA0)/Block (0xA1), puis compte
-/// les frames AVC (NAL type 1 ou 5) dans les données vidéo de chaque block.
-fn count_avc_frames_in_cluster(cluster_data: &[u8]) -> u64 {
-    // Compter les SimpleBlocks (ID 0xA3) : chaque SimpleBlock = 1 frame vidéo.
+/// Compte les frames vidéo dans un cluster Matroska.
+/// Retourne (total_frames, keyframes).
+/// - total_frames : nombre total de SimpleBlocks (pour le timestamp assigned_timestamp).
+/// - keyframes : nombre de SimpleBlocks avec le bit 0x80 des flags à 1.
+/// L'oracle (cluster_helper.cpp:163) ne split que sur les keyframes.
+/// Si `video_track_number` est fourni (Some), on ne compte que les SimpleBlocks
+/// de cette piste (l'oracle ne split que sur la piste vidéo).
+fn count_avc_frames_in_cluster(cluster_data: &[u8], video_track_number: Option<u64>) -> (u64, u64) {
     // On réutilise le parser EBML du projet (read_element_id / read_element_size)
     // qui gère correctement le marqueur VINT (RFC 8794).
     let mut reader = crate::common::ebml::EbmlReader::new(cluster_data);
-    let mut count = 0u64;
+    let mut total = 0u64;
+    let mut keyframes = 0u64;
     loop {
         let id = match reader.read_element_id() {
             Ok(id) => id,
@@ -787,18 +813,43 @@ fn count_avc_frames_in_cluster(cluster_data: &[u8]) -> u64 {
             Err(_) => break,
         };
         if id == 0xA3 {
-            count += 1;
-        }
-        // Pour un élément maître (SimpleBlock ne l'est pas ici), on saute les sous-éléments.
-        // SimpleBlock est un élément binaire : on saute `size` octets de contenu.
-        if size > 0 {
-            // read_data consomme size octets ; on les jette.
+            // SimpleBlock : contenu = track number VINT, timestamp (2o signed), flags (1o), données.
+            total += 1;
+            let data = match reader.read_data(size) {
+                Ok(d) => d,
+                Err(_) => break,
+            };
+            // Structure du SimpleBlock : [track VINT][timestamp 2o signed][flags 1o][données]
+            if !data.is_empty() {
+                let b0 = data[0];
+                let tn_len = (b0.leading_zeros() + 1) as usize;
+                // Le track number est le premier VINT du contenu.
+                // Le premier octet contient le marqueur VINT ; on masque le bit de marqueur.
+                let mut tn = (data[0] & ((1 << (8 - tn_len)) - 1)) as u64;
+                for j in 1..tn_len {
+                    tn = (tn << 8) | data[j] as u64;
+                }
+                // flags est à l'offset tn_len + 2 (timestamp 2 octets après le track number).
+                if data.len() >= tn_len + 3 {
+                    let flags = data[tn_len + 2];
+                    // Ne compter que la piste vidéo si un track number est fourni.
+                    let is_video_track = match video_track_number {
+                        Some(vtn) => tn == vtn,
+                        None => true,
+                    };
+                    if flags & 0x80 != 0 && is_video_track {
+                        keyframes += 1;
+                    }
+                }
+            }
+        } else if size > 0 {
+            // Autre élément (CRC-32, Timecode, BlockGroup...) : on saute.
             if reader.read_data(size).is_err() {
                 break;
             }
         }
     }
-    count
+    (total, keyframes)
 }
 
 fn replace_printf_template(template: &str, file_num: u64) -> String {

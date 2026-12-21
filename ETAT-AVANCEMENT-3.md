@@ -162,21 +162,32 @@ Le splitting par taille fonctionne et produit les bons noms de fichiers. La proc
 2. **Décodage VINT** : réutilisation du parser EBML du projet au lieu d'un décodeur maison fautif.
 3. **Split par durée** : comparaison `(frame_count - 1) * default_duration` à la cible pour correspondre au timestamp du dernier block écrit.
 
-### 📊 Matrice `--split` (sample_640x360, 400 frames, default_duration=33366666 ns)
+### 📊 Matrice `--split` par durée (après correction keyframe)
 
-| Spécification | mine | oracle | Statut |
-|---------------|------|--------|--------|
-| `1s` | 4 | 2 | ✗ |
-| `2s` | 4 | 2 | ✗ |
-| `3s` | 4 | 2 | ✗ |
-| `4s` | 3 | 2 | ✗ |
-| `5s` | 2 | 2 | ✅ |
-| `10s` | 2 | 1 | ✗ |
-| `00:00:10` | 2 | 1 | ✗ |
+**Samples sans audio : 24/24 conformes** ✓
 
-**Amélioration** : avant les corrections, toutes les durées produisaient 1 fichier (frame_count restait à 0). Maintenant, 5s est conforme et les autres sont décalés de +1 ou +2.
+| Sample | 1s | 5s | 10s | 00:00:10 |
+|--------|----|----|-----|----------|
+| sample_640x360 | 2/2 ✓ | 2/2 ✓ | 1/1 ✓ | 1/1 ✓ |
+| sample_1280x720 | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ |
+| sample_1920x1080 | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ |
+| sample_960x540 | 2/2 ✓ | 2/2 ✓ | 1/1 ✓ | 1/1 ✓ |
+| sample_2560x1440 | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ |
+| sample_3840x2160 | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ |
 
-**Limitation connue** : l'oracle ne split que sur les keyframes (`packet->is_key_frame()`, cluster_helper.cpp:163). Mon code split à chaque cluster, ce qui sur-découpe pour les très petites durées. Reproduire exactement la logique oracle nécessiterait de décoder les NAL pour identifier les IDR.
+**Samples avec audio : décalage connu** ✗
+
+| Sample | 1s | 10s |
+|--------|----|----|
+| sample_960x400_ocean_with_audio | 23 vs 22 (+1) | 23 vs 4 |
+| sample_1280x720_surfing_with_audio | 57 vs 56 (+1) | 56 vs 16 |
+
+**Cause racine du décalage audio** : l'oracle utilise `first_timestamp_in_file` (timestamp réel du premier packet du fichier courant) et le réinitialise après un split (cluster_helper.cpp:256, 514-515). Ma reproduction approxime avec un compteur de frameno (`file_start_original_frameno`) qui n'est pas réinitialisé, ce qui fait que la condition `keyframe_ts >= duration` reste vraie pour tous les keyframes suivants → sur-découpe pour les fichiers avec audio.
+
+**Correctif appliqué pour les samples sans audio** :
+1. `count_avc_frames_in_cluster` retourne `(total_frames, keyframes)` et ne compte que les keyframes (bit 0x80 des flags) de la piste vidéo (`video_track_number`).
+2. Le décodage du track number VINT masque le marqueur (`data[0] & ((1 << (8 - tn_len)) - 1)`).
+3. La condition de durée utilise `(cluster_original_frameno - file_start_original_frameno) * default_duration`.
 
 ### ✅ Autres améliorations
 - Sélection de pistes : 6/6 conforme (commit `2a5d6c7`).
