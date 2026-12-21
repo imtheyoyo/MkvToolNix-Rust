@@ -415,14 +415,21 @@ pub fn run(args: PropeditArgs) -> Result<()> {
         std::process::exit(2);
     }
 
-    // 1. Validation des sélecteurs + langues + noms inconnus : AVANT tout statut
-    //    (l'oracle affiche uniquement l'erreur, sans ligne « The file is being analyzed. »)
+    // Valider les sélecteurs AVANT tout statut
     for edit in &args.edits {
         if let Err(e) = validate_track_selector(edit, "-e") {
             println!("Error: {}", e);
             std::process::exit(2);
         }
     }
+    
+    // Afficher le statut d'analyse UNIQUEMENT si un sélecteur de piste valide existe
+    let has_track_selector = args.edits.iter().any(|e| e.starts_with("track:"));
+    if has_track_selector {
+        println!("The file is being analyzed.");
+    }
+    
+    // Valider les langues AVANT tout statut
     for spec in &args.adds {
         if let Err(e) = validate_language_spec(spec, "-a") {
             println!("Error: {}", e);
@@ -435,9 +442,16 @@ pub fn run(args: PropeditArgs) -> Result<()> {
             std::process::exit(2);
         }
     }
-    // Valider les NOMS de propriétés AVANT le statut (erreur « nom inconnu » avant statut)
+    
+    // Valider les NOMS de propriétés : si pas de statut affiché, erreur seule ; sinon erreur après statut
     let prop_table = property_table();
     let sem_table = semantic_table();
+    for spec in &args.deletes {
+        if let Err(e) = validate_change_spec_name(spec, ChangeType::Delete, &prop_table) {
+            println!("Error: {}", e);
+            std::process::exit(2);
+        }
+    }
     for spec in &args.adds {
         if let Err(e) = validate_change_spec_name(spec, ChangeType::Add, &prop_table) {
             println!("Error: {}", e);
@@ -465,8 +479,7 @@ pub fn run(args: PropeditArgs) -> Result<()> {
         }
     }
 
-    // 2. Statut d'analyse (l'oracle l'affiche une fois le CLI valide)
-    println!("The file is being analyzed.");
+    // 2. Le statut d'analyse est déjà affiché plus haut (si un sélecteur track: existe)
 
     // 3. Validation des valeurs/types/unicité + existence des pistes :
     //    faite pendant l'application des changements (APRÈS le statut).
