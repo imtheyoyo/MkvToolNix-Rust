@@ -307,6 +307,8 @@ fn extract_streaming(
 }
 
 /// Parse un SimpleBlock : retourne (track_number, timestamp, frame).
+/// NB : pour le mode timestamps_v2, utiliser parse_simpleblock_frames qui
+/// reproduit la boucle NumberFrames() de tracks.cpp:220-221.
 fn parse_simpleblock(block: &[u8]) -> Option<(u64, i64, &[u8])> {
     if block.is_empty() { return None; }
     let first = block[0];
@@ -325,6 +327,50 @@ fn parse_simpleblock(block: &[u8]) -> Option<(u64, i64, &[u8])> {
     if i >= block.len() { return None; }
     i += 1;
     Some((track_number, timestamp, &block[i..]))
+}
+
+/// Combine parse_simpleblock + lacing : retourne (track_number, timestamp,
+/// nombre_frames). Le nombre de frames vient du lacing Xiph (1er octet après
+/// les flags = nombre de frames - 1 si < 255, sinon 254 + octets suivants).
+/// Utilisé par le mode timestamps_v2 (tracks.cpp:220-221 boucle sur
+/// NumberFrames()).
+///
+/// IMPORTANT : libmatroska NumberFrames() ne délace le compteur Xiph que si
+/// les bits de lacing des FLAGS du block sont armés (mesure sur Yo : flags
+/// 0x86/0x84 -> lace+1 frames ; flags 0x80 -> 1 frame même avec un 1er octet
+/// de données valant 33). Sans ça, 62 blocks Yo donnent 34 timestamps au lieu
+/// de 1 (2046 de trop).
+fn parse_simpleblock_frames(block: &[u8]) -> Option<(u64, i64, u64)> {
+    let (track_number, timestamp, frame) = parse_simpleblock(block)?;
+    // Flags : octet juste après le VINT track + le ts int16.
+    let first = block[0];
+    let varint_len = if first == 0 { 8 } else { (first.leading_zeros() + 1) as usize };
+    let flags = block.get(varint_len + 2).copied().unwrap_or(0);
+    // Lacing Xiph actif seulement si un bit de lacing (0x02/0x04) est armé.
+    let n_frames = if (flags & 0x06) != 0 && !frame.is_empty() {
+        let b0 = frame[0];
+        if b0 < 255 {
+            (b0 as u64) + 1
+        } else {
+            // 255 : nombre supplémentaire en VINT après le 255.
+            // (cas rarissime ; on retombe sur 255 frames si décodage impossible)
+            let mut extra = 0u64;
+            let mut j = 1usize;
+            while j < frame.len() {
+                let v = crate::common::ebml::decode_vint_data(&frame[j..]);
+                if v == 0 { break; }
+                extra += v;
+                // longueur de cette VINT : on recalcule via le premier octet
+                let b = frame[j];
+                let len = if b == 0 { 1 } else { (8 - b.leading_zeros() as usize).max(1) };
+                j += len;
+            }
+            255 + extra
+        }
+    } else {
+        1
+    };
+    Some((track_number, timestamp, n_frames))
 }
 
 /// Parse un entier signé big-endian (quelle que soit la longueur).
@@ -1550,17 +1596,23 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
                             }
                         }
                     } else if sub_id == crate::common::ids::SIMPLEBLOCK_ID {
-                        // SimpleBlock : chaque frame -> 1 timestamp, durée = DefaultDuration.
-                        // Filtre par TrackNumber de la piste TID demandée (tracks.cpp:212-221).
+                        // SimpleBlock : chaque FRAME -> 1 timestamp (tracks.cpp:220-221
+                        // boucle sur NumberFrames()). Durée = DefaultDuration.
+                        // Filtre par TrackNumber de la piste TID demandée.
                         let block_data = sub_ebml.read_data(sub_size)?;
                         if !block_data.is_empty() {
-                            if let Some((block_tnum, block_ts, _frame)) = parse_simpleblock(&block_data) {
+                            if let Some((block_tnum, block_ts, n_frames)) = parse_simpleblock_frames(&block_data) {
                                 if block_tnum == tnum {
                                     // Le timestamp du block est RELATIF au timecode du
                                     // cluster : le vrai mkvextract ajoute le timecode du
                                     // cluster (GlobalTimestamp de libmatroska).
                                     let absolute_ts = cluster_ts + block_ts;
-                                    timestamps.push((absolute_ts * tc_scale, default_dur));
+                                    for idx in 0..n_frames {
+                                        timestamps.push((
+                                            absolute_ts * tc_scale + idx as i64 * default_dur,
+                                            default_dur,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -1573,17 +1625,28 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
                             if block_tnum == tnum {
                                 let absolute_ts = cluster_ts + block_ts;
                                 let duration = if dur > 0 { (dur as i64) * tc_scale } else { default_dur };
-                                timestamps.push((absolute_ts * tc_scale, duration));
+                                let n_frames = if dur > 0 { 1 } else { 1 };
+                                for idx in 0..n_frames {
+                                    timestamps.push((
+                                        (absolute_ts + idx as i64) * tc_scale,
+                                        duration,
+                                    ));
+                                }
                             }
                         }
                     } else if sub_id == crate::common::ids::BLOCK_ID {
                         // Block isolé (rare) : traité comme un SimpleBlock.
                         let block_data = sub_ebml.read_data(sub_size)?;
                         if !block_data.is_empty() {
-                            if let Some((block_tnum, block_ts, _frame)) = parse_simpleblock(&block_data) {
+                            if let Some((block_tnum, block_ts, n_frames)) = parse_simpleblock_frames(&block_data) {
                                 if block_tnum == tnum {
                                     let absolute_ts = cluster_ts + block_ts;
-                                    timestamps.push((absolute_ts * tc_scale, default_dur));
+                                    for idx in 0..n_frames {
+                                        timestamps.push((
+                                            (absolute_ts + idx as i64) * tc_scale,
+                                            default_dur,
+                                        ));
+                                    }
                                 }
                             }
                         }
