@@ -466,19 +466,28 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     let mut frame_count = 0u64;
 
     // Fonction helper pour créer un nouveau fichier de sortie.
+    // Supporte les templates de nommage : %d, %03d, %02d, etc. (comme l'oracle mkvmerge).
     let create_split_file = |base_path: &std::path::Path, file_num: u64| -> Result<MkvWriter<BufWriter<std::fs::File>>> {
-        // Comme l'oracle : toujours insérer le numéro (-001, -002, ...) avant l'extension,
-        // même pour le premier fichier.
-        let ext = base_path.extension().and_then(|s| s.to_str()).unwrap_or("");
-        let stem = base_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let new_name = if ext.is_empty() {
-            format!("{}-{:03}", stem, file_num)
+        // Détecter si le nom de base contient un template %d / %0Nd.
+        let base_str = base_path.to_string_lossy().to_string();
+        let (new_name, new_path) = if base_str.contains("%") {
+            // Remplacer le motif %...d par le numéro de fichier formaté.
+            // Supporte %d, %02d, %03d, etc. (zéros de padding optionnels).
+            let replaced = replace_printf_template(&base_str, file_num);
+            (std::path::PathBuf::from(&replaced), std::path::PathBuf::from(&replaced))
         } else {
-            format!("{}-{:03}.{}", stem, file_num, ext)
+            // Pas de template : insérer -001, -002, ... avant l'extension (comme l'oracle).
+            let ext = base_path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let stem = base_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let name = if ext.is_empty() {
+                format!("{}-{:03}", stem, file_num)
+            } else {
+                format!("{}-{:03}.{}", stem, file_num, ext)
+            };
+            (base_path.with_file_name(&name), base_path.with_file_name(name))
         };
-        let path = base_path.with_file_name(new_name);
         
-        let file = std::fs::File::create(&path)?;
+        let file = std::fs::File::create(&new_path)?;
         let mut writer = MkvWriter::new(BufWriter::new(file));
         writer.write_ebml_header()?;
         writer.begin_segment()?;
@@ -633,6 +642,46 @@ fn count_avc_frames_in_cluster(cluster_data: &[u8]) -> u64 {
         i += size as usize;
     }
     total_frames
+}
+
+/// Remplace les motifs de template printf (%d, %03d, %02d, etc.) par le numéro de fichier.
+/// Comme l'oracle mkvmerge : %d -> numéro sans padding, %03d -> padding à 3 chiffres, etc.
+fn replace_printf_template(template: &str, file_num: u64) -> String {
+    let mut result = String::new();
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            // Lire le motif : %[0-9]*d
+            let mut digits = String::new();
+            let mut has_padding = false;
+            let mut saw_d = false;
+            loop {
+                match chars.peek() {
+                    Some('0') => { digits.push('0'); has_padding = true; chars.next(); }
+                    Some(d) if d.is_ascii_digit() => { digits.push(*d); chars.next(); }
+                    Some('d') => { chars.next(); saw_d = true; break; }
+                    _ => break,
+                }
+            }
+            if saw_d {
+                // Motif %d ou %0Nd valide : remplacer par le numéro formaté.
+                if has_padding {
+                    // Padding : digits = "03" pour %03d -> largeur 3 (parse "03" = 3).
+                    let pad_width: usize = digits.parse().unwrap_or(1).max(1);
+                    result.push_str(&format!("{:0>width$}", file_num, width = pad_width));
+                } else {
+                    // %d : numéro sans padding.
+                    result.push_str(&file_num.to_string());
+                }
+            } else {
+                // Pas de motif valide (% suivi d'autre chose) : garder le '%' littéral.
+                result.push('%');
+            }
+        } else {
+            result.push(c);
+        }
+    }
+    result
 }
 
 /// Compte le nombre de frames vidéo AVC dans un flux AVCC (length-prefixed).
