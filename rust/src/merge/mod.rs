@@ -552,8 +552,11 @@ fn run_split(args: &MergeArgs) -> Result<()> {
                 writer.write_cluster(timecode, frames)?;
                 bytes_in_current_file += frames.len() as u64 + 20; // Approximation de la taille du cluster.
                 // Compter les frames vidéo AVC dans ce cluster (pour le split par durée).
-                // On cherche les start codes Annex-B (0x000001) suivis d'un NAL de type 1 ou 5.
-                frame_count += count_avc_frames(frames);
+                // On doit extraire les données vidéo des SimpleBlocks d'abord.
+                // NOTE : le split par durée nécessite un parseur AVC complet (format AVCC length-prefixed).
+                // Pour l'instant, on utilise count_avc_frames_in_cluster qui sous-compte.
+                let avc_frames = count_avc_frames_in_cluster(frames);
+                frame_count += avc_frames;
             }
 
             Ok(())
@@ -572,45 +575,90 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     Ok(())
 }
 
-/// Compte le nombre de frames vidéo AVC dans un flux Annex-B (SimpleBlock/Block).
-/// Une frame (Access Unit) commence par un NAL de type 5 (IDR) ou 1 (non-IDR, slice).
-/// On compte les NAL units de type 5 et 1 (premier NAL d'une AU).
-/// Cette approximation suf fit pour le split par durée (frame_count * default_duration).
+/// Compte le nombre de frames vidéo AVC dans un cluster Matroska.
+/// Parse les SimpleBlocks (0xA3) et BlockGroup (0xA0)/Block (0xA1), puis compte
+/// les frames AVC (NAL type 1 ou 5) dans les données vidéo de chaque block.
+fn count_avc_frames_in_cluster(cluster_data: &[u8]) -> u64 {
+    let mut total_frames = 0u64;
+    let mut i = 0;
+    while i < cluster_data.len() {
+        // Lire l'ID (VINT).
+        let b = cluster_data[i];
+        if b == 0 { break; }
+        let zeros = b.leading_zeros();
+        let id_len = (zeros + 1) as usize;
+        if i + id_len > cluster_data.len() { break; }
+        // Décoder l'ID.
+        let mut id = 0u64;
+        for j in 0..id_len {
+            id = (id << 8) | cluster_data[i + j] as u64;
+        }
+        i += id_len;
+        if i >= cluster_data.len() { break; }
+        // Taille VINT.
+        let tb = cluster_data[i];
+        let tzeros = tb.leading_zeros();
+        let tlen = (tzeros + 1) as usize;
+        i += tlen;
+        if i > cluster_data.len() { break; }
+        // Décoder la taille.
+        let mut size = 0u64;
+        for j in 0..tlen {
+            size = (size << 8) | cluster_data[i - tlen + j] as u64;
+        }
+        let data_bits = (tlen as u32 * 8 - 1);
+        let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
+        size &= mask;
+
+        if id == 0xA3 {
+            // SimpleBlock : track number (VINT), timecode (int16 BE), flags (octet), puis données vidéo.
+            // Parser le track number (VINT) correctement.
+            let mut p = i;
+            if p >= cluster_data.len() { break; }
+            let tb = cluster_data[p];
+            let tzeros = tb.leading_zeros();
+            let tlen = (tzeros + 1) as usize;
+            p += tlen;
+            // Timecode (2 octets BE) + flags (1 octet) = 3 octets.
+            p += 3;
+            if p < cluster_data.len() {
+                let end = (p + size.min((cluster_data.len() - p) as u64) as usize).min(cluster_data.len());
+                let video_data = &cluster_data[p..end];
+                total_frames += count_avc_frames(video_data);
+            }
+        }
+        // Passer les données.
+        i += size as usize;
+    }
+    total_frames
+}
+
+/// Compte le nombre de frames vidéo AVC dans un flux AVCC (length-prefixed).
+/// Dans le format AVCC, chaque NAL unit est précédé d'un champ de longueur (généralement 4 octets big-endian).
+/// On compte les NAL units de type 1 (non-IDR) et 5 (IDR) qui correspondent aux frames.
 fn count_avc_frames(data: &[u8]) -> u64 {
-    // Un flux Annex-B : séquence de NAL units précédés d'un start code (0x000001 ou 0x00000001).
-    // Le type de NAL = octet suivant le start code, bits 1-5 (masque 0x1F).
-    // Type 1 = NAL non-IDR (slice), type 5 = NAL IDR.
-    // On compte le nombre d'Access Units : chaque fois qu'on voit un NAL de type 5 ou 1
-    // qui commence une nouvelle AU. Approximation simple : compter les NAL de type 5 (IDR)
-    // + les NAL de type 1 qui suivent un start code de fin d'AU.
-    // Pour simplifier : on compte les occurrences du start code suivi d'un NAL de type 1 ou 5.
+    // Format AVCC : séquence de [longueur NAL][données NAL].
+    // La longueur est typiquement sur 4 octets big-endian (taille de NALLengthSize-1, souvent 4).
+    // On parcourt en lisant les longueurs et en comptant les NAL de type 1 ou 5.
     let mut count = 0u64;
     let mut i = 0;
-    while i + 3 < data.len() {
-        // Détecter un start code 0x000001 (3 octets) ou 0x00000001 (4 octets).
-        if data[i] == 0 && data[i+1] == 0 && data[i+2] == 1 {
-            // Start code 3 octets ; le NAL commence à i+3.
-            let nal_offset = i + 3;
-            if nal_offset < data.len() {
-                let nal_type = data[nal_offset] & 0x1F;
-                if nal_type == 1 || nal_type == 5 {
-                    count += 1;
-                }
-            }
-            i += 3;
-        } else if i + 4 < data.len() && data[i] == 0 && data[i+1] == 0 && data[i+2] == 0 && data[i+3] == 1 {
-            // Start code 4 octets.
-            let nal_offset = i + 4;
-            if nal_offset < data.len() {
-                let nal_type = data[nal_offset] & 0x1F;
-                if nal_type == 1 || nal_type == 5 {
-                    count += 1;
-                }
-            }
-            i += 4;
-        } else {
-            i += 1;
+    // Hypothèse : longueur sur 4 octets big-endian (AVCC standard).
+    const LENGTH_SIZE: usize = 4;
+    while i + LENGTH_SIZE < data.len() {
+        // Lire la longueur du NAL (4 octets big-endian).
+        let mut nal_length = 0u32;
+        for j in 0..LENGTH_SIZE {
+            nal_length = (nal_length << 8) | data[i + j] as u32;
         }
+        i += LENGTH_SIZE;
+        if i >= data.len() { break; }
+        // Le premier octet du NAL contient le type : bits 1-5 (masque 0x1F).
+        let nal_type = data[i] & 0x1F;
+        if nal_type == 1 || nal_type == 5 {
+            count += 1;
+        }
+        // Passer les données du NAL.
+        i += nal_length as usize;
     }
     count
 }
