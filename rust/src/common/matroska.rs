@@ -167,7 +167,8 @@ pub fn is_master_element(id: u64) -> bool {
             | TRACKENTRY_ID
             | VIDEO_ID
             | AUDIO_ID
-            | CHAPTERATOM_ID
+            | CHAPTER_ATOM_ID
+            | CHAPTER_DISPLAY_ID
             | crate::common::ids::ATTACHMENTS_ID
             | crate::common::ids::TAGS_ID
             | crate::common::ids::TAG_ID

@@ -13,17 +13,22 @@ pub const CLUSTER_ID: u64 = 0x1F43B675;
 pub const CHAPTERATOM_ID: u64 = 0x45A3;
 
 // --- Chapters ---
-pub const EDITIONS_ID: u64 = 0x4598;
-pub const EDITION_ENTRY_ID: u64 = 0x4599;
-pub const CHAPTER_SEGMENTS_ID: u64 = 0x1043A770;
-pub const CHAPTER_SEGMENT_ENTRY_ID: u64 = 0xB6;
+// IDs réels d'après libmatroska / element_info.cpp (MKV v4) :
+//   Chapters=0x1043A770, EditionEntry=0x45B9, ChapterAtom=0xB6,
+//   ChapterUID=0x73C4, ChapterTimeStart=0x91, ChapterDisplay=0x80,
+//   ChapterString=0x85, ChapterLanguage=0x437C, EditionUID=0x45BC.
+pub const CHAPTERS_ID: u64 = 0x1043A770;
+pub const EDITION_ENTRY_ID: u64 = 0x45B9;
+pub const CHAPTER_ATOM_ID: u64 = 0xB6;
+pub const CHAPTER_DISPLAY_ID: u64 = 0x80;
+pub const CHAPTER_STRING_ID: u64 = 0x85;
+pub const CHAPTER_LANGUAGE_ID: u64 = 0x437C;
+pub const CHAPTER_UID_ID: u64 = 0x73C4;
+pub const EDITION_UID_ID: u64 = 0x45BC;
 pub const CHAPTER_TIME_START_ID: u64 = 0x91;
-pub const CHAPTER_TIME_END_ID: u64 = 0xB6; // Hmm, conflict? No, CHAPTER_TIME_END is 0xB6? Let me check.
-pub const CHAPTER_UID_ID: u64 = 0x73C5;
-pub const CHAPTER_NAME_ID: u64 = 0x536E;
-pub const CHAPTER_TRACK_ID: u64 = 0x83;
-pub const CHAPTER_HIDDEN_ID: u64 = 0x73C4;
-pub const CHAPTER_ENABLED_ID: u64 = 0x45BC;
+pub const CHAPTER_TIME_END_ID: u64 = 0x92;
+pub const CHAPTER_HIDDEN_ID: u64 = 0x98;
+pub const CHAPTER_ENABLED_ID: u64 = 0x4598;
 pub const CHAPTER_TRANSMITTED_ID: u64 = 0x45A2;
 
 // --- Tags ---
@@ -56,8 +61,10 @@ pub const CUE_TRACK_ID: u64 = 0xF7;
 pub const CUE_CLUSTER_POSITION_ID: u64 = 0xF1;
 pub const CUE_BLOCK_NUMBER_ID: u64 = 0x5378;
 pub const CUE_CODEC_STATE_ID: u64 = 0xEA;
-pub const CUE_DURATION_ID: u64 = 0x53B6;
+pub const CUE_DURATION_ID: u64 = 0xB2;
 pub const CUE_RELATIVE_POSITIONS_ID: u64 = 0x53B5;
+/// ID CueRelativePosition (alias) : 0x53B5.
+pub const CUE_RELATIVE_POSITION_ID: u64 = 0xF0;
 /// ID Timestamp (Timecode du Cluster) : 0xE7.
 pub const TIMECODE_ID: u64 = 0xE7;
 /// ID SimpleBlock (frame vidéo/audio) : 0xA3.
@@ -79,8 +86,14 @@ pub const WRITINGAPP_ID: u64 = 0x5742;
 
 // --- Piste ---
 pub const TRACKS_ID: u64 = 0x1654AE6B;
-pub const TRACKNUMBER_ID: u64 = 0xD7;
+/// ID TrackNumber (spec Matroska officielle, RFC 9559) : 0xD7.
+pub const TRACK_NUMBER_ID: u64 = 0xD7;
+/// ID TrackUID : 0x73C5.
 pub const TRACKUID_ID: u64 = 0x73C5;
+/// Alias conservé (utilisé par d'autres modules).
+pub const TRACKNUMBER_ID: u64 = 0xD7;
+/// Alias de TRACKENTRY_ID (0xAE) : TrackEntry.
+pub const TRACK_ENTRY_ID: u64 = 0xAE;
 pub const TRACKTYPE_ID: u64 = 0x83;
 pub const CODECID_ID: u64 = 0x86;
 pub const CODECPRIVATE_ID: u64 = 0x63A2;

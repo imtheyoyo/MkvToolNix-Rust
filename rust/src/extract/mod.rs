@@ -13,6 +13,7 @@ use anyhow::Result;
 use clap::Parser;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use crate::common::ebml::EbmlReader;
 
 /// Calcule segment_data_start_pos : position après l'ID Segment + sa taille VINT.
 /// Le vrai mkvextract ajoute cette valeur au cluster_position dans le mode cues.
@@ -309,8 +310,9 @@ fn extract_streaming(
 fn parse_simpleblock(block: &[u8]) -> Option<(u64, i64, &[u8])> {
     if block.is_empty() { return None; }
     let first = block[0];
-    let k = first.leading_zeros();
-    let varint_len = if first == 0 { 8 } else { (k + 1) as usize };
+    // Nombre d'octets du VINT du track number = position du bit marqueur
+    // depuis le MSB = leading_zeros + 1.
+    let varint_len = if first == 0 { 8 } else { (first.leading_zeros() + 1) as usize };
     if block.len() < varint_len + 3 { return None; }
     let track_number = crate::common::ebml::decode_vint_data(&block[..varint_len]);
     let mut i = varint_len;
@@ -387,11 +389,35 @@ fn parse_blockgroup(blockgroup: &[u8]) -> Option<(u64, i64, Vec<u8>, u64)> {
 
 /// Parse un entier non signé big-endian.
 fn parse_unsigned_be(data: &[u8]) -> u64 {
-    let mut val: u64 = 0;
+    let mut v = 0u64;
     for &b in data {
-        val = (val << 8) | (b as u64);
+        v = (v << 8) | b as u64;
     }
-    val
+    v
+}
+
+/// Reproduit mtx::string::format_rational (src/common/strings/formatting.cpp:135-155) :
+/// quotient entier, puis fraction à `precision` décimales si le modulo est non nul,
+/// zéros de droite eliminés.
+fn format_rational(numerator: i64, denominator: i64) -> String {
+    let mut output = format!("{}", numerator / denominator);
+    let fractional_part = numerator % denominator;
+
+    if fractional_part != 0 {
+        output.push_str(&format!(".{:06}", fractional_part));
+        let mut end = output.len();
+        while end > 0 {
+            let c = output.as_bytes()[end - 1];
+            if c == b'0' || c == b'.' {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        output.truncate(end);
+    }
+
+    output
 }
 
 /// Écrit une frame dans le bon format pur selon le codec de la piste.
@@ -657,112 +683,194 @@ fn run_chapters_mode(args: ExtractArgs) -> Result<()> {
     let mut reader = BufReader::new(file);
     let mut ebml = EbmlReader::new(&mut reader);
 
-    // Créer le fichier de sortie
+    // Collectionner les chapitres : (edition_flags, edition_uid, [(uid, time_start, displays)])
+    // Structure identique au vrai mkvextract : BOM + DOCTYPE + <Chapters> + <EditionEntry> + <ChapterAtom>.
+    #[derive(Default)]
+    struct ChapterData {
+        uid: u64,
+        time_start: u64,
+        displays: Vec<(String, String, String)>, // (ChapterString, ChapterLanguage, ChapLanguageIETF)
+    }
+    #[derive(Default)]
+    struct EditionData {
+        flags: (u8, u8, u8), // hidden, default, ordered
+        uid: u64,
+        chapters: Vec<ChapterData>,
+    }
+
+    let mut editions: Vec<EditionData> = Vec::new();
+    let mut current_edition: Option<EditionData> = None;
+    let mut current_chapter: Option<ChapterData> = None;
+    let mut current_display: Option<(String, String, String)> = None;
+
+    // Parse un timestamp en ns -> format HH:MM:SS.nnnnnnnnn (9 décimales, comme format_timestamp du vrai)
+    fn format_chapter_time(ts: u64) -> String {
+        let h = ts / 3600_000_000_000;
+        let m = (ts / 60_000_000_000) % 60;
+        let s = (ts / 1_000_000_000) % 60;
+        let ns = ts % 1_000_000_000;
+        format!("{:02}:{:02}:{:02}.{:09}", h, m, s, ns)
+    }
+
+    // Parser récursivement un niveau EBML ; on remonte les chapitres dans current_edition.
+    fn parse_level<R: std::io::Read>(
+        ebml: &mut EbmlReader<R>,
+        editions: &mut Vec<EditionData>,
+        current_edition: &mut Option<EditionData>,
+        current_chapter: &mut Option<ChapterData>,
+        current_display: &mut Option<(String, String, String)>,
+    ) -> Result<()> {
+        loop {
+            let id = match ebml.read_element_id() { Ok(v) => v, Err(_) => break };
+            let (size, _size_unknown) = match ebml.read_element_size() { Ok(v) => v, Err(_) => break };
+
+            match id {
+                crate::common::ids::CHAPTERS_ID | 0x1043a770 => {
+                    // ChapterSegments (spéc. obsolète) : contient des ChapterSegmentEdition -> on les parse comme des chapitres.
+                    let data = ebml.read_data(size)?;
+                    let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+                    parse_level(&mut sub, editions, current_edition, current_chapter, current_display)?;
+                }
+                crate::common::ids::EDITION_ENTRY_ID | 0x45b9 => {
+                    // Nouvelle EditionEntry
+                    let ed = EditionData::default();
+                    *current_edition = Some(ed);
+                    let data = ebml.read_data(size)?;
+                    let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+                    parse_level(&mut sub, editions, current_edition, current_chapter, current_display)?;
+                    if let Some(ed) = current_edition.take() {
+                        editions.push(ed);
+                    }
+                }
+                crate::common::ids::CHAPTER_ATOM_ID | 0xb6 => {
+                    // ChapterAtom
+                    let ch = ChapterData::default();
+                    *current_chapter = Some(ch);
+                    let data = ebml.read_data(size)?;
+                    let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+                    parse_level(&mut sub, editions, current_edition, current_chapter, current_display)?;
+                    if let Some(ch) = current_chapter.take() {
+                        if let Some(ed) = current_edition.as_mut() {
+                            ed.chapters.push(ch);
+                        }
+                    }
+                }
+                crate::common::ids::CHAPTER_UID_ID | crate::common::ids::EDITION_UID_ID | 0x73c4 | 0x45bc => {
+                    // ChapterUID / EditionUID : UID 8 octets big-endian
+                    let d = ebml.read_data(size)?;
+                    let mut v = 0u64;
+                    for &b in &d { v = (v << 8) | b as u64; }
+                    if current_chapter.is_some() {
+                        if let Some(ch) = current_chapter.as_mut() { ch.uid = v; }
+                    } else if current_edition.is_some() {
+                        if let Some(ed) = current_edition.as_mut() { ed.uid = v; }
+                    }
+                }
+                crate::common::ids::CHAPTER_TIME_START_ID | 0x91 => {
+                    let d = ebml.read_data(size)?;
+                    let mut v = 0u64;
+                    for &b in &d { v = (v << 8) | b as u64; }
+                    if let Some(ch) = current_chapter.as_mut() { ch.time_start = v; }
+                }
+                crate::common::ids::CHAPTER_DISPLAY_ID | 0x80 => {
+                    // ChapterDisplay : contient ChapterString (0x85) et ChapterLanguage (0x437C).
+                    let data = ebml.read_data(size)?;
+                    let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+                    let mut s = String::new();
+                    let mut lang = String::new();
+                    let mut ietf = String::new();
+                    loop {
+                        let cid = match sub.read_element_id() { Ok(v) => v, Err(_) => break };
+                        let (cs, _) = match sub.read_element_size() { Ok(v) => v, Err(_) => break };
+                        match cid {
+                            crate::common::ids::CHAPTER_STRING_ID | 0x85 => {
+                                let d = sub.read_data(cs)?;
+                                s = String::from_utf8_lossy(&d).to_string();
+                            }
+                            crate::common::ids::CHAPTER_LANGUAGE_ID | 0x437c => {
+                                let d = sub.read_data(cs)?;
+                                lang = String::from_utf8_lossy(&d).to_string();
+                            }
+                            0x437d => {
+                                let d = sub.read_data(cs)?;
+                                ietf = String::from_utf8_lossy(&d).to_string();
+                            }
+                            _ => { let _ = sub.read_data(cs)?; }
+                        }
+                    }
+                    if let Some(ch) = current_chapter.as_mut() {
+                        ch.displays.push((s, lang, ietf));
+                    }
+                }
+                _ => {
+                    // Element inconnu : si c'est un master element, parser récursivement, sinon sauter.
+                    let d = ebml.read_data(size)?;
+                    if crate::common::matroska::is_master_element(id) {
+                        let mut sub = EbmlReader::new(std::io::Cursor::new(d));
+                        parse_level(&mut sub, editions, current_edition, current_chapter, current_display)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    parse_level(&mut ebml, &mut editions, &mut current_edition, &mut current_chapter, &mut current_display)?;
+
+    // Si aucun chapitre : comme le vrai, ne PAS produire de fichier.
+    let total_chapters: usize = editions.iter().map(|e| e.chapters.len()).sum();
+    if total_chapters == 0 {
+        return Ok(());
+    }
+
+    // Écrire le XML : BOM + declaration + DOCTYPE + <Chapters>
     let out_path = if args.specs.is_empty() {
         args.output.join("chapters.xml")
     } else {
         std::path::PathBuf::from(&args.specs[0])
     };
-
     let mut out_file = std::fs::File::create(&out_path)?;
-    
-    // Écrire l'en-tête XML
+    out_file.write_all(&[0xEF, 0xBB, 0xBF])?;
     writeln!(out_file, "<?xml version=\"1.0\"?>")?;
-    writeln!(out_file, "<!-- This is a Matroska chapters file -->")?;
-    writeln!(out_file, "<Segments>")?;
+    writeln!(out_file, "<!-- <!DOCTYPE Chapters SYSTEM \"matroskachapters.dtd\"> -->")?;
+    writeln!(out_file, "<Chapters>")?;
 
-    // Scanner pour trouver les chapitres
-    let mut chapter_count = 0u64;
-    
-    fn scan_for_chapters<R: std::io::Read>(ebml: &mut EbmlReader<R>, out_file: &mut std::fs::File, chapter_count: &mut u64) -> Result<()> {
-        loop {
-            let id = match ebml.read_element_id() { Ok(id) => id, Err(_) => break };
-            let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
-            
-            if id == crate::common::ids::CHAPTER_SEGMENTS_ID {
-                // ChapterSegments : contient les chapitres
-                let data = ebml.read_data(size)?;
-                let mut sub_ebml = EbmlReader::new(std::io::Cursor::new(data));
-                
-                loop {
-                    let sub_id = match sub_ebml.read_element_id() { Ok(id) => id, Err(_) => break };
-                    let (sub_size, _) = match sub_ebml.read_element_size() { Ok(s) => s, Err(_) => break };
-                    
-                    if sub_id == crate::common::ids::CHAPTER_SEGMENT_ENTRY_ID {
-                        // ChapterSegmentEntry : un chapitre
-                        let chapter_data = sub_ebml.read_data(sub_size)?;
-                        let mut chapter_reader = EbmlReader::new(std::io::Cursor::new(chapter_data));
-                        
-                        let mut chapter_uid: u64 = 0;
-                        let mut chapter_time_start: u64 = 0;
-                        let mut chapter_time_end: u64 = 0;
-                        let mut chapter_name = String::new();
-                        
-                        loop {
-                            let inner_id = match chapter_reader.read_element_id() { Ok(id) => id, Err(_) => break };
-                            let (inner_size, _) = match chapter_reader.read_element_size() { Ok(s) => s, Err(_) => break };
-                            
-                            match inner_id {
-                                crate::common::ids::CHAPTER_UID_ID => {
-                                    let uid_data = chapter_reader.read_data(inner_size)?;
-                                    chapter_uid = 0;
-                                    for &b in &uid_data { chapter_uid = (chapter_uid << 8) | b as u64; }
-                                }
-                                crate::common::ids::CHAPTER_TIME_START_ID => {
-                                    let time_data = chapter_reader.read_data(inner_size)?;
-                                    chapter_time_start = 0;
-                                    for &b in &time_data { chapter_time_start = (chapter_time_start << 8) | b as u64; }
-                                }
-                                crate::common::ids::CHAPTER_TIME_END_ID => {
-                                    let time_data = chapter_reader.read_data(inner_size)?;
-                                    chapter_time_end = 0;
-                                    for &b in &time_data { chapter_time_end = (chapter_time_end << 8) | b as u64; }
-                                }
-                                crate::common::ids::CHAPTER_NAME_ID => {
-                                    let name_data = chapter_reader.read_data(inner_size)?;
-                                    chapter_name = String::from_utf8_lossy(&name_data).to_string();
-                                }
-                                _ => { let _ = chapter_reader.read_data(inner_size)?; }
-                            }
-                        }
-                        
-                        // Écrire le chapitre en XML
-                        writeln!(out_file, "  <ChapterAtom>")?;
-                        writeln!(out_file, "    <ChapterUID>{}</ChapterUID>", chapter_uid)?;
-                        writeln!(out_file, "    <ChapterTimeStart>{}</ChapterTimeStart>", chapter_time_start)?;
-                        writeln!(out_file, "    <ChapterTimeEnd>{}</ChapterTimeEnd>", chapter_time_end)?;
-                        writeln!(out_file, "    <ChapterDisplay>")?;
-                        writeln!(out_file, "      <ChapString>{}</ChapString>", chapter_name)?;
-                        writeln!(out_file, "    </ChapterDisplay>")?;
-                        writeln!(out_file, "  </ChapterAtom>")?;
-                        
-                        *chapter_count += 1;
-                    } else {
-                        let _ = sub_ebml.read_data(sub_size)?;
+    for ed in &editions {
+        writeln!(out_file, "  <EditionEntry>")?;
+        writeln!(out_file, "    <EditionFlagHidden>{}</EditionFlagHidden>", ed.flags.0)?;
+        writeln!(out_file, "    <EditionFlagDefault>{}</EditionFlagDefault>", ed.flags.1)?;
+        writeln!(out_file, "    <EditionFlagOrdered>{}</EditionFlagOrdered>", ed.flags.2)?;
+        if ed.uid != 0 {
+            writeln!(out_file, "    <EditionUID>{}</EditionUID>", ed.uid)?;
+        }
+        for ch in &ed.chapters {
+            writeln!(out_file, "    <ChapterAtom>")?;
+            if ch.uid != 0 {
+                writeln!(out_file, "      <ChapterUID>{}</ChapterUID>", ch.uid)?;
+            }
+            writeln!(out_file, "      <ChapterTimeStart>{}</ChapterTimeStart>", format_chapter_time(ch.time_start))?;
+            if !ch.displays.is_empty() {
+                writeln!(out_file, "      <ChapterDisplay>")?;
+                for (s, lang, ietf) in &ch.displays {
+                    if !s.is_empty() {
+                        writeln!(out_file, "        <ChapterString>{}</ChapterString>", s)?;
+                    }
+                    if !lang.is_empty() {
+                        writeln!(out_file, "        <ChapterLanguage>{}</ChapterLanguage>", lang)?;
+                    }
+                    if !ietf.is_empty() {
+                        writeln!(out_file, "        <ChapLanguageIETF>{}</ChapLanguageIETF>", ietf)?;
                     }
                 }
-            } else if crate::common::matroska::is_master_element(id) {
-                let data = ebml.read_data(size)?;
-                let mut sub = EbmlReader::new(std::io::Cursor::new(data));
-                scan_for_chapters(&mut sub, out_file, chapter_count)?;
-            } else {
-                let _ = ebml.read_data(size)?;
+                writeln!(out_file, "      </ChapterDisplay>")?;
             }
+            writeln!(out_file, "    </ChapterAtom>")?;
         }
-        Ok(())
+        writeln!(out_file, "  </EditionEntry>")?;
     }
-    
-    scan_for_chapters(&mut ebml, &mut out_file, &mut chapter_count)?;
-    
-    // Écrire la fermeture XML
-    writeln!(out_file, "</Segments>")?;
-    
-    if chapter_count == 0 {
-        eprintln!("Warning: no chapters found in {}", args.file.display());
-    } else {
-        eprintln!("Extracted {} chapters", chapter_count);
-    }
-    
+    writeln!(out_file, "</Chapters>")?;
+
+    eprintln!("Extracted {} chapters", total_chapters);
     Ok(())
 }
 
@@ -933,11 +1041,7 @@ fn run_cuesheet_mode(args: ExtractArgs) -> Result<()> {
             let id = match ebml.read_element_id() { Ok(id) => id, Err(_) => break };
             let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
 
-            if id == crate::common::ids::CHAPTER_SEGMENTS_ID {
-                let data = ebml.read_data(size)?;
-                let mut sub = EbmlReader::new(std::io::Cursor::new(data));
-                collect_editions(&mut sub, chapters)?;
-            } else if id == crate::common::ids::EDITIONS_ID {
+            if id == crate::common::ids::CHAPTERS_ID {
                 let data = ebml.read_data(size)?;
                 let mut sub = EbmlReader::new(std::io::Cursor::new(data));
                 collect_editions(&mut sub, chapters)?;
@@ -946,7 +1050,7 @@ fn run_cuesheet_mode(args: ExtractArgs) -> Result<()> {
                 let data = ebml.read_data(size)?;
                 let mut sub = EbmlReader::new(std::io::Cursor::new(data));
                 collect_editions(&mut sub, chapters)?;
-            } else if id == crate::common::ids::CHAPTERATOM_ID {
+            } else if id == crate::common::ids::CHAPTER_ATOM_ID {
                 // ChapterAtom : UID (0x73C4/73C5 non standard ici) + ChapterTimeStart
                 let data = ebml.read_data(size)?;
                 let mut sub = EbmlReader::new(std::io::Cursor::new(data));
@@ -955,7 +1059,7 @@ fn run_cuesheet_mode(args: ExtractArgs) -> Result<()> {
                 loop {
                     let cid = match sub.read_element_id() { Ok(v) => v, Err(_) => break };
                     let (cs, _) = match sub.read_element_size() { Ok(v) => v, Err(_) => break };
-                    if cid == crate::common::ids::CHAPTER_UID_ID || cid == crate::common::ids::CHAPTER_HIDDEN_ID {
+                    if cid == crate::common::ids::CHAPTER_UID_ID || cid == crate::common::ids::EDITION_UID_ID {
                         let d = sub.read_data(cs)?;
                         let mut v = 0u64;
                         for &b in &d { v = (v << 8) | b as u64; }
@@ -970,6 +1074,11 @@ fn run_cuesheet_mode(args: ExtractArgs) -> Result<()> {
                     }
                 }
                 chapters.push((uid, tstart, String::new()));
+            } else if crate::common::matroska::is_master_element(id) {
+                // Master element quelconque (Segment, Tracks, Tags...) : descendre récursivement.
+                let data = ebml.read_data(size)?;
+                let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+                collect_editions(&mut sub, chapters)?;
             } else {
                 let _ = ebml.read_data(size)?;
             }
@@ -1007,8 +1116,8 @@ fn run_cuesheet_mode(args: ExtractArgs) -> Result<()> {
         }
     }
 
-    // FILE "<nom du fichier source>" WAVE (cuesheets.cpp:134)
-    let src_name = args.file.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    // FILE "<chemin du fichier source>" WAVE (cuesheets.cpp:134) : le vrai écrit le chemin COMPLET tel que passé en ligne de commande.
+    let src_name = args.file.to_string_lossy().to_string();
     writeln!(out_file, "FILE \"{}\" WAVE", src_name)?;
 
     // Un TRACK par chapitre (cuesheets.cpp:140)
@@ -1024,48 +1133,46 @@ fn run_cuesheet_mode(args: ExtractArgs) -> Result<()> {
 
 fn run_attachments_mode(args: ExtractArgs) -> Result<()> {
     use crate::common::ebml::EbmlReader;
-    
+
     use std::io::BufReader;
 
     let file = std::fs::File::open(&args.file)?;
     let mut reader = BufReader::new(file);
     let mut ebml = EbmlReader::new(&mut reader);
-    
-    // Créer le répertoire de sortie
-    let out_dir = if args.specs.is_empty() {
-        args.output.join("attachments")
-    } else {
-        // Format: all:<directory> ou AID:<file>
-        let spec = &args.specs[0];
-        if let Some((_, path)) = spec.split_once(':') {
-            std::path::PathBuf::from(path)
-        } else {
-            args.output.join("attachments")
+
+    // Syntaxe du vrai mkvextract : AID:fichier (un par spec), AID = index 1-based
+    // (parse_number dans extract_cli_parser.cpp; pas de champ FileNumber dans le fichier).
+    // Sans spec : "Nothing to do" comme le vrai.
+    let mut specs: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    for spec in &args.specs {
+        if let Some((aid, path)) = spec.split_once(':') {
+            if let Ok(n) = aid.trim().parse::<u64>() {
+                specs.push((n, std::path::PathBuf::from(path)));
+            }
         }
-    };
-    std::fs::create_dir_all(&out_dir)?;
-    
+    }
+
     let mut attach_count = 0u64;
-    
-    // Scan récensif : cherche les éléments AttachedFile (0x61A7) partout,
+
+    // Scan récursif : cherche les éléments AttachedFile (0x61A7) partout,
     // en récursant dans tous les éléments maîtres (Segment, Attachments, Tags, etc.).
-    fn scan_for_attachments<R: std::io::Read>(ebml: &mut EbmlReader<R>, out_dir: &std::path::Path, attach_count: &mut u64) -> Result<()> {
+    fn scan_for_attachments<R: std::io::Read>(ebml: &mut EbmlReader<R>, specs: &[(u64, std::path::PathBuf)], attach_count: &mut u64) -> Result<()> {
         loop {
             let id = match ebml.read_element_id() { Ok(id) => id, Err(_) => break };
             let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
-            
+
             if id == crate::common::ids::ATTACHED_FILE_ID {
-                // AttachedFile : contient FileName (0x466E), FileData (0x465C), etc.
+                // AttachedFile : contient FileNumber (0x467E?), FileName (0x466E), FileData (0x465C), etc.
                 let file_data = ebml.read_data(size)?;
                 let mut file_reader = EbmlReader::new(std::io::Cursor::new(file_data));
-                
+
                 let mut file_name = String::from("attachment.bin");
                 let mut file_content: Vec<u8> = Vec::new();
-                
+
                 loop {
                     let inner_id = match file_reader.read_element_id() { Ok(id) => id, Err(_) => break };
                     let (inner_size, _) = match file_reader.read_element_size() { Ok(s) => s, Err(_) => break };
-                    
+
                     if inner_id == crate::common::ids::FILE_NAME_ID {
                         let name_data = file_reader.read_data(inner_size)?;
                         file_name = String::from_utf8_lossy(&name_data).to_string();
@@ -1075,33 +1182,172 @@ fn run_attachments_mode(args: ExtractArgs) -> Result<()> {
                         let _ = file_reader.read_data(inner_size)?;
                     }
                 }
-                
-                if !file_content.is_empty() {
-                    let out_path = out_dir.join(&file_name);
+
+                // Sélection : specs "AID:nom" => n'écrire que les attachments dont l'index
+                // (1-based, ordre de parcours) correspond à un AID demandé.
+                let idx = *attach_count + 1; // attach_count est incrémenté après écriture
+                let target = if specs.is_empty() {
+                    None
+                } else {
+                    specs.iter().find(|(aid, _)| *aid == idx).map(|(_, p)| p.clone())
+                };
+
+                if let Some(out_path) = target {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
                     std::fs::write(&out_path, &file_content)?;
-                    eprintln!("Extracted attachment: {} ({} bytes)", file_name, file_content.len());
+                    eprintln!("The attachment #{}, ID {}, size {}, is written to '{}'.",
+                        idx, 0u64, file_content.len(), out_path.display());
                     *attach_count += 1;
                 }
             } else if crate::common::matroska::is_master_element(id) {
                 // Récursion dans les éléments maîtres (Segment, Tracks, Attachments, Tags, Cues...).
                 let data = ebml.read_data(size)?;
                 let mut sub = EbmlReader::new(std::io::Cursor::new(data));
-                scan_for_attachments(&mut sub, out_dir, attach_count)?;
+                scan_for_attachments(&mut sub, specs, attach_count)?;
             } else {
                 let _ = ebml.read_data(size)?;
             }
         }
         Ok(())
     }
-    
-    scan_for_attachments(&mut ebml, &out_dir, &mut attach_count)?;
-    
+
+    scan_for_attachments(&mut ebml, &specs, &mut attach_count)?;
+
     if attach_count == 0 {
-        eprintln!("Warning: no attachments found in {}", args.file.display());
-    } else {
-        eprintln!("Extracted {} attachments", attach_count);
+        eprintln!("Error: Nothing to do.");
     }
-    
+
+    Ok(())
+}
+
+/// Mappe TID -> TrackNumber comme dans le vrai (generate_track_number_map dans cues.cpp) :
+/// pour chaque TrackEntry, si TrackNumber est présent, map[tid++] = TrackNumber.
+fn collect_tid_to_number<R: std::io::Read>(ebml: &mut EbmlReader<R>, map: &mut std::collections::HashMap<u64, u64>) -> Result<()> {
+    let mut next_tid = 0u64;
+    loop {
+        let id = match ebml.read_element_id() { Ok(id) => id, Err(_) => break };
+        let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
+
+        if id == crate::common::ids::TRACKS_ID {
+            let data = ebml.read_data(size)?;
+            let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+            loop {
+                let tid_entry_id = match sub.read_element_id() { Ok(v) => v, Err(_) => break };
+                let (ts, _) = match sub.read_element_size() { Ok(v) => v, Err(_) => break };
+                if tid_entry_id == crate::common::ids::TRACK_ENTRY_ID {
+                    let d = sub.read_data(ts)?;
+                    let mut te = EbmlReader::new(std::io::Cursor::new(d));
+                    let mut track_number: Option<u64> = None;
+                    loop {
+                        let inner_id = match te.read_element_id() { Ok(v) => v, Err(_) => break };
+                        let (is, _) = match te.read_element_size() { Ok(v) => v, Err(_) => break };
+                        if inner_id == crate::common::ids::TRACK_NUMBER_ID {
+                            let td = te.read_data(is)?;
+                            let mut v = 0u64;
+                            for &b in &td { v = (v << 8) | b as u64; }
+                            track_number = Some(v);
+                        } else {
+                            let _ = te.read_data(is)?;
+                        }
+                    }
+                    if let Some(n) = track_number {
+                        map.insert(next_tid, n);
+                        next_tid += 1;
+                    }
+                } else {
+                    let _ = sub.read_data(ts)?;
+                }
+            }
+            break; // les tracks sont en tête ; inutile de continuer
+        } else if crate::common::matroska::is_master_element(id) {
+            let data = ebml.read_data(size)?;
+            let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+            collect_tid_to_number(&mut sub, map)?;
+        } else {
+            let _ = ebml.read_data(size)?;
+        }
+    }
+    Ok(())
+}
+
+/// Collecte les cues d'une piste donnée : (cue_time, cluster_position, relative_position),
+/// en ne gardant que les CueTrackPositions dont CueTrack == track_number.
+fn collect_cues_for_track<R: std::io::Read>(ebml: &mut crate::common::ebml::EbmlReader<R>, _tid: u64, track_number: u64, cues: &mut Vec<(u64, u64, u64)>) -> Result<()> {
+    loop {
+        let id = match ebml.read_element_id() { Ok(v) => v, Err(_) => break };
+        let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
+
+        if id == crate::common::ids::CUES_ID {
+            let data = ebml.read_data(size)?;
+            let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+            loop {
+                let sub_id = match sub.read_element_id() { Ok(v) => v, Err(_) => break };
+                let (ss, _) = match sub.read_element_size() { Ok(v) => v, Err(_) => break };
+                if sub_id == crate::common::ids::CUE_POINT_ID {
+                    let cd = sub.read_data(ss)?;
+                    let mut cr = EbmlReader::new(std::io::Cursor::new(cd));
+                    let mut cue_time: u64 = 0;
+                    let mut cluster_position: Option<u64> = None;
+                    let mut relative_position: Option<u64> = None;
+                    loop {
+                        let inner_id = match cr.read_element_id() { Ok(v) => v, Err(_) => break };
+                        let (is, _) = match cr.read_element_size() { Ok(v) => v, Err(_) => break };
+                        if inner_id == crate::common::ids::CUE_TIME_ID {
+                            let d = cr.read_data(is)?;
+                            let mut v = 0u64;
+                            for &b in &d { v = (v << 8) | b as u64; }
+                            cue_time = v;
+                        } else if inner_id == crate::common::ids::CUE_TRACK_POSITIONS_ID {
+                            let td = cr.read_data(is)?;
+                            let mut tr = EbmlReader::new(std::io::Cursor::new(td));
+                            loop {
+                                let tp_id = match tr.read_element_id() { Ok(v) => v, Err(_) => break };
+                                let (ts, _) = match tr.read_element_size() { Ok(v) => v, Err(_) => break };
+                                if tp_id == crate::common::ids::CUE_TRACK_ID {
+                                    let d = tr.read_data(ts)?;
+                                    let mut v = 0u64;
+                                    for &b in &d { v = (v << 8) | b as u64; }
+                                    if v != track_number {
+                                        cue_time = u64::MAX; // marqueur : on ignore ce CueTrackPositions
+                                    }
+                                } else if tp_id == crate::common::ids::CUE_CLUSTER_POSITION_ID {
+                                    let d = tr.read_data(ts)?;
+                                    let mut v = 0u64;
+                                    for &b in &d { v = (v << 8) | b as u64; }
+                                    cluster_position = Some(v);
+                                } else if tp_id == crate::common::ids::CUE_RELATIVE_POSITION_ID {
+                                    let d = tr.read_data(ts)?;
+                                    let mut v = 0u64;
+                                    for &b in &d { v = (v << 8) | b as u64; }
+                                    relative_position = Some(v);
+                                } else {
+                                    let _ = tr.read_data(ts)?;
+                                }
+                            }
+                            if cluster_position.is_some() && cue_time != u64::MAX {
+                                cues.push((cue_time, cluster_position.unwrap_or(0), relative_position.unwrap_or(0)));
+                            }
+                        } else {
+                            let _ = cr.read_data(is)?;
+                        }
+                    }
+                } else {
+                    let _ = sub.read_data(ss)?;
+                }
+            }
+            break;
+        } else if crate::common::matroska::is_master_element(id) {
+            let data = ebml.read_data(size)?;
+            let mut sub = EbmlReader::new(std::io::Cursor::new(data));
+            collect_cues_for_track(&mut sub, _tid, track_number, cues)?;
+        } else {
+            let _ = ebml.read_data(size)?;
+        }
+    }
     Ok(())
 }
 
@@ -1113,132 +1359,74 @@ fn run_cues_mode(args: ExtractArgs) -> Result<()> {
     let mut reader = BufReader::new(file);
     let mut ebml = EbmlReader::new(&mut reader);
 
-    // Créer le fichier de sortie
-    let out_path = if args.specs.is_empty() {
-        args.output.join("cues.txt")
-    } else {
-        // Format: TID:out.file (on ignore TID pour l'instant)
-        let spec = &args.specs[0];
-        if let Some((_, path)) = spec.split_once(':') {
-            std::path::PathBuf::from(path)
-        } else {
-            std::path::PathBuf::from(spec)
-        }
-    };
-    
-    let mut out_file = std::fs::File::create(&out_path)?;
-    let mut cue_count = 0u64;
-    
-    // Calculer segment_data_start_pos : position après l'ID Segment + sa taille VINT.
-    // Le vrai mkvextract ajoute cette valeur au cluster_position.
-    let segment_data_start_pos = compute_segment_data_start_pos(&args.file)?;
-    
-    // Scanner récursivement pour trouver l'élément Cues
-    fn scan_for_cues<R: std::io::Read>(ebml: &mut EbmlReader<R>, out_file: &mut std::fs::File, cue_count: &mut u64, segment_data_start_pos: u64, file_path: &std::path::Path) -> Result<()> {
-        loop {
-            let id = match ebml.read_element_id() { Ok(id) => id, Err(_) => break };
-            let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
-            
-            if id == crate::common::ids::CUES_ID {
-                let data = ebml.read_data(size)?;
-                let mut sub_ebml = EbmlReader::new(std::io::Cursor::new(data));
-                
-                loop {
-                    let sub_id = match sub_ebml.read_element_id() { Ok(id) => id, Err(_) => break };
-                    let (sub_size, _) = match sub_ebml.read_element_size() { Ok(s) => s, Err(_) => break };
-                    
-                    if sub_id == 0xBB {
-                        // CuePoint : contient CueTime (0xB3) et CueTrackPositions (0xB7)
-                        let cue_data = sub_ebml.read_data(sub_size)?;
-                        let mut cue_reader = EbmlReader::new(std::io::Cursor::new(cue_data));
-                        
-                        let mut cue_time: u64 = 0;
-                        let mut cluster_position: u64 = 0;
-                        let mut relative_position: u64 = 0;
-                        
-                        loop {
-                            let cue_inner_id = match cue_reader.read_element_id() { Ok(id) => id, Err(_) => break };
-                            let (cue_inner_size, _) = match cue_reader.read_element_size() { Ok(s) => s, Err(_) => break };
-                            
-                            match cue_inner_id {
-                                0xB3 => {
-                                    // CueTime (entier non signé big-endian, en unités TimecodeScale)
-                                    let time_data = cue_reader.read_data(cue_inner_size)?;
-                                    cue_time = 0;
-                                    for &b in &time_data { cue_time = (cue_time << 8) | b as u64; }
-                                }
-                                0xB7 => {
-                                    // CueTrackPositions : contient CueTrack (0xF7), CueClusterPosition (0xF1), CueRelativePosition (0x53B5)
-                                    let tp_data = cue_reader.read_data(cue_inner_size)?;
-                                    let mut tp_reader = EbmlReader::new(std::io::Cursor::new(tp_data));
-                                    loop {
-                                        let tp_id = match tp_reader.read_element_id() { Ok(id) => id, Err(_) => break };
-                                        let (tp_size, _) = match tp_reader.read_element_size() { Ok(s) => s, Err(_) => break };
-                                        match tp_id {
-                                            0xF1 => {
-                                                // CueClusterPosition
-                                                let pos_data = tp_reader.read_data(tp_size)?;
-                                                cluster_position = 0;
-                                                for &b in &pos_data { cluster_position = (cluster_position << 8) | b as u64; }
-                                                // Ajouter segment_data_start_pos comme dans le vrai mkvextract
-                                                cluster_position += segment_data_start_pos;
-                                            }
-                                            0x53B5 | 0xF0 => {
-                                                // CueRelativePosition : ID 0x53B5 (spec) ou 0xF0 (ce fichier)
-                                                let block_data = tp_reader.read_data(tp_size)?;
-                                                relative_position = 0;
-                                                for &b in &block_data { relative_position = (relative_position << 8) | b as u64; }
-                                            }
-                                            _ => { let _ = tp_reader.read_data(tp_size)?; }
-                                        }
-                                    }
-                                }
-                                _ => { let _ = cue_reader.read_data(cue_inner_size)?; }
-                            }
-                        }
-                        
-                        // Format du vrai mkvextract : timestamp=HH:MM:SS.nnnnnnnnn duration=- cluster_position=N relative_position=N
-                        // cue_time est en unités TimecodeScale (ici 1 ms = 1_000_000 ns).
-                        // Le vrai affiche des nanosecondes : on convertit cue_time (ms) en ns puis on formate.
-                        let total_ns = cue_time.saturating_mul(1_000_000);
-                        let secs = total_ns / 1_000_000_000;
-                        let ns = total_ns % 1_000_000_000;
-                        
-                        // Le vrai mkvextract ajoute get_head_size(*cluster) à relative_position.
-                        // get_head_size = taille de l'en-tête EBML du cluster visé (ID + taille VINT).
-                        // On lit cette taille à la position absolue cluster_position dans le fichier.
-                        let head_size = read_cluster_head_size(file_path, cluster_position).unwrap_or(0);
-                        let final_relative_position = relative_position + head_size;
-                        
-                        // Format du vrai mkvextract : timestamp=HH:MM:SS.nnnnnnnnn duration=- cluster_position=N relative_position=N
-                        // Le dernier timestamp du vrai a une précision décimale (28236.708333), les autres sont entiers.
-                        // Pour l'instant, on garde le format entier ; la précision décimale sera ajoutée si nécessaire.
-                        writeln!(out_file, "timestamp={:02}:{:02}:{:02}.{ns:09} duration=- cluster_position={cluster_position} relative_position={final_relative_position}", secs / 3600, (secs / 60) % 60, secs % 60)?;
-                        *cue_count += 1;
-                    } else {
-                        let _ = sub_ebml.read_data(sub_size)?;
-                    }
-                }
-                break;
-            } else if crate::common::matroska::is_master_element(id) {
-                let data = ebml.read_data(size)?;
-                let mut sub = EbmlReader::new(std::io::Cursor::new(data));
-                scan_for_cues(&mut sub, out_file, cue_count, segment_data_start_pos, file_path)?;
-            } else {
-                let _ = ebml.read_data(size)?;
+    // Mapping TID -> TrackNumber comme dans le vrai (generate_track_number_map dans cues.cpp) :
+    // pour chaque TrackEntry, si TrackNumber (0x73C5) est présent, map[tid++] = TrackNumber.
+    let mut tid_to_number: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    collect_tid_to_number(&mut ebml, &mut tid_to_number)?;
+
+    // Parsing des specs TID:fichier (comme le vrai : parse_number sur "AID:fichier").
+    // Sans spec => le vrai donne "Error: You must specify at least one track ID/file name" (exit 1).
+    if args.specs.is_empty() {
+        eprintln!("Error: You must specify at least one track ID/file name");
+        std::process::exit(1);
+    }
+    let mut wanted: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    for spec in &args.specs {
+        let (aid, path) = spec.split_once(':').unwrap_or((spec.as_str(), spec.as_str()));
+        let n: u64 = match aid.trim().parse() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("Error: Invalid track ID/file name specification in argument '{}'", spec);
+                std::process::exit(1);
             }
+        };
+        wanted.push((n, std::path::PathBuf::from(path)));
+    }
+
+    // Pour chaque TID demandé : vérifier la présence, filtrer les CueTrackPositions par TrackNumber.
+    // Reproduire exactement les messages du vrai :
+    //   - "The file does not contain track ID {tid}." si le TID n'existe pas
+    //   - "There are no cues for track ID {tid}." si aucune cue pour ce TID
+    //   - "The cues for track {tid} are written to '{fichier}'." si succès
+    let mut total_written = 0u64;
+    for (tid, out_path) in &wanted {
+        let track_number = match tid_to_number.get(tid) {
+            Some(v) => *v,
+            None => {
+                eprintln!("Error: The file does not contain track ID {}.", tid);
+                std::process::exit(1);
+            }
+        };
+
+        let mut cues: Vec<(u64, u64, u64)> = Vec::new(); // (time, cluster_pos, rel_pos)
+        // Second passage avec un reader FRAIS : collect_tid_to_number a épuisé le reader racine.
+        {
+            let file2 = std::fs::File::open(&args.file)?;
+            let mut reader2 = std::io::BufReader::new(file2);
+            let mut ebml2 = EbmlReader::new(&mut reader2);
+            collect_cues_for_track(&mut ebml2, *tid, track_number, &mut cues)?;
         }
-        Ok(())
+
+        if cues.is_empty() {
+            eprintln!("Error: There are no cues for track ID {}.", tid);
+            std::process::exit(1);
+        }
+
+        eprintln!("The cues for track {} are written to '{}'.", tid, out_path.display());
+        let mut out_file = std::fs::File::create(out_path)?;
+        use std::io::Write;
+        let segment_data_start_pos = compute_segment_data_start_pos(&args.file)?;
+        for (cue_time, cluster_pos, rel_pos) in &cues {
+            let total_ns = cue_time.saturating_mul(1_000_000);
+            let secs = total_ns / 1_000_000_000;
+            let ns = total_ns % 1_000_000_000;
+            let head_size = read_cluster_head_size(&args.file, *cluster_pos + segment_data_start_pos).unwrap_or(0);
+            writeln!(out_file, "timestamp={:02}:{:02}:{:02}.{ns:09} duration=- cluster_position={} relative_position={}",
+                secs / 3600, (secs / 60) % 60, secs % 60, cluster_pos + segment_data_start_pos, rel_pos + head_size)?;
+            total_written += 1;
+        }
     }
-    
-    scan_for_cues(&mut ebml, &mut out_file, &mut cue_count, segment_data_start_pos, &args.file)?;
-    
-    if cue_count == 0 {
-        eprintln!("Warning: no cues found in {}", args.file.display());
-    } else {
-        eprintln!("Extracted {} cue points", cue_count);
-    }
-    
+
     Ok(())
 }
 
@@ -1251,25 +1439,90 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
     let mut reader = BufReader::new(file);
     let mut ebml = EbmlReader::new(&mut reader);
 
-    // Créer le fichier de sortie
-    let out_path = if args.specs.is_empty() {
-        args.output.join("timestamps.txt")
+    // Sémantique du vrai (src/extract/tracks.cpp:52-221) :
+    // - un extracteur par spec, clé = TrackNumber de la piste TID (index 0-based des TrackEntry) ;
+    // - les blocks d'autres pistes sont ignorés ;
+    // - durée SimpleBlock = DefaultDuration de la piste (0 si absent) ;
+    // - durée BlockGroup = BlockDuration×tc_scale si présent, sinon DefaultDuration×NumberFrames ;
+    // - sortie : tri, chaque ligne format_rational(ts, 1e6, 6), puis dernière ligne last+duration.
+    let (_seg_info, tracks) = crate::common::matroska::read_tracks(&args.file)?;
+    let tc_scale = if _seg_info.timecode_scale > 0 {
+        _seg_info.timecode_scale as i64
     } else {
-        // Format: TID:out.file (pour l'instant on ignore TID)
-        let spec = &args.specs[0];
-        if let Some((_, path)) = spec.split_once(':') {
-            std::path::PathBuf::from(path)
-        } else {
-            std::path::PathBuf::from(spec)
-        }
+        1_000_000
     };
 
-    // Collecter les timestamps avec leur durée (pour la dernière ligne).
-    // Le vrai mkvextract : trie, écrit chaque timestamp, puis ajoute (dernier + durée).
-    let mut timestamps: Vec<(i64, i64)> = Vec::new(); // (timestamp, durée) en unités TimecodeScale
-    
+    // Le vrai mkvextract traite chaque spec TID:fichier indépendamment (tracks.cpp:74-133
+    // crée un extracteur par spec). Une seule passe de scan suffit : scan_for_timestamps
+    // filtre déjà par TrackNumber (tnum), donc un scan par TID sur le même flux.
+    if std::env::var("TS_DEBUG").is_ok() {
+        eprintln!("DBG specs={:?} tc_scale={} tracks_len={}", args.specs, tc_scale, tracks.len());
+        for (idx, t) in tracks.iter().enumerate() {
+            eprintln!("DBG   track[{}]: number={} type={} codec={}", idx, t.number, t.track_type, t.codec_id);
+        }
+    }
+
+    // Résoudre chaque spec en (TID, chemin de sortie).
+    // Format du vrai mkvextract : "TID:fichier" ; sans ":", TID seul + fichier par défaut.
+    let out_paths: Vec<std::path::PathBuf> = if args.specs.is_empty() {
+        vec![args.output.join("timestamps.txt")]
+    } else {
+        args.specs
+            .iter()
+            .map(|spec| match spec.split_once(':') {
+                Some((_, path)) => std::path::PathBuf::from(path),
+                None => args.output.join("timestamps.txt"),
+            })
+            .collect()
+    };
+
+    // Un Vec de timestamps par spec.
+    let mut per_spec: Vec<Vec<(i64, i64)>> = (0..out_paths.len()).map(|_| Vec::new()).collect();
+
+    // Scanner le fichier une seule passe par spec (le reader est re-consulté à chaque
+    // spec via seek depuis le début du Segment — simplest : relire tout le fichier
+    // par spec, comme le fait le vrai en créant un extracteur par spec).
+    for (spec_idx, spec) in args.specs.iter().enumerate() {
+        let tid: u64 = spec
+            .split(':')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let track = match tracks.get(tid as usize) {
+            Some(t) => t,
+            None => {
+                eprintln!(
+                    "Error: No track with the ID {} was found in the source file.",
+                    tid
+                );
+                std::process::exit(2);
+            }
+        };
+        let tnum = track.number;
+        let default_dur = track.default_duration as i64; // ns
+
+        // Reader frais pour cette spec.
+        let file = std::fs::File::open(&args.file)?;
+        let mut reader = BufReader::new(file);
+        let mut ebml = EbmlReader::new(&mut reader);
+        scan_for_timestamps(&mut ebml, &mut per_spec[spec_idx], tnum, tc_scale, default_dur)?;
+    }
+
+    // Si aucune spec : un scan complet avec TID=0 (comportement historique).
+    if args.specs.is_empty() {
+        let tnum = tracks.first().map(|t| t.number).unwrap_or(0);
+        let default_dur = tracks.first().map(|t| t.default_duration as i64).unwrap_or(0);
+        scan_for_timestamps(&mut ebml, &mut per_spec[0], tnum, tc_scale, default_dur)?;
+    }
+
     // Scanner pour trouver les timestamps dans les clusters
-    fn scan_for_timestamps<R: std::io::Read>(ebml: &mut EbmlReader<R>, timestamps: &mut Vec<(i64, i64)>) -> Result<()> {
+    fn scan_for_timestamps<R: std::io::Read>(
+        ebml: &mut EbmlReader<R>,
+        timestamps: &mut Vec<(i64, i64)>,
+        tnum: u64,
+        tc_scale: i64,
+        default_dur: i64,
+    ) -> Result<()> {
         loop {
             let id = match ebml.read_element_id() { Ok(id) => id, Err(_) => break };
             let (size, _) = match ebml.read_element_size() { Ok(s) => s, Err(_) => break };
@@ -1295,24 +1548,45 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
                                 cluster_ts = (cluster_ts << 8) | (b as i64);
                             }
                         }
-                    } else if sub_id == crate::common::ids::SIMPLEBLOCK_ID || sub_id == crate::common::ids::BLOCK_ID || sub_id == crate::common::ids::BLOCKGROUP_ID {
-                        // SimpleBlock/Block/BlockGroup : contient un timestamp relatif au cluster
+                        if std::env::var("TS_DEBUG").is_ok() {
+                            eprintln!("DBG cluster_ts={} (timecode data len={})", cluster_ts, time_data.len());
+                        }
+                    } else if sub_id == crate::common::ids::SIMPLEBLOCK_ID {
+                        // SimpleBlock : chaque frame -> 1 timestamp, durée = DefaultDuration.
+                        // Filtre par TrackNumber de la piste TID demandée (tracks.cpp:212-221).
                         let block_data = sub_ebml.read_data(sub_size)?;
                         if !block_data.is_empty() {
-                            // Parser le SimpleBlock pour extraire le timestamp
-                            if let Some((_track_number, block_ts, _frame)) = parse_simpleblock(&block_data) {
-                                let absolute_ts = cluster_ts + block_ts;
-                                
-                                // Pour les BlockGroup, extraire aussi la durée (BlockDuration 0x4489).
-                                let mut duration: i64 = 0;
-                                if sub_id == crate::common::ids::BLOCKGROUP_ID {
-                                    if let Some((_, _, _, dur)) = parse_blockgroup(&block_data) {
-                                        duration = dur as i64;
-                                    }
+                            if let Some((block_tnum, block_ts, _frame)) = parse_simpleblock(&block_data) {
+                                if block_tnum == tnum {
+                                    // Le timestamp du block est RELATIF au timecode du
+                                    // cluster : le vrai mkvextract ajoute le timecode du
+                                    // cluster (GlobalTimestamp de libmatroska).
+                                    let absolute_ts = cluster_ts + block_ts;
+                                    timestamps.push((absolute_ts * tc_scale, default_dur));
                                 }
-                                
-                                // Ajouter le timestamp au Vec
-                                timestamps.push((absolute_ts, duration));
+                            }
+                        }
+                    } else if sub_id == crate::common::ids::BLOCKGROUP_ID {
+                        // BlockGroup : durée = BlockDuration×tc_scale si présent, sinon
+                        // DefaultDuration×NumberFrames, puis durée/NumberFrames par frame
+                        // (tracks.cpp:192-207). Timestamp ABSOLU (cf. SimpleBlock).
+                        let blockgroup_data = sub_ebml.read_data(sub_size)?;
+                        if let Some((block_tnum, block_ts, _frame, dur)) = parse_blockgroup(&blockgroup_data) {
+                            if block_tnum == tnum {
+                                let absolute_ts = cluster_ts + block_ts;
+                                let duration = if dur > 0 { (dur as i64) * tc_scale } else { default_dur };
+                                timestamps.push((absolute_ts * tc_scale, duration));
+                            }
+                        }
+                    } else if sub_id == crate::common::ids::BLOCK_ID {
+                        // Block isolé (rare) : traité comme un SimpleBlock.
+                        let block_data = sub_ebml.read_data(sub_size)?;
+                        if !block_data.is_empty() {
+                            if let Some((block_tnum, block_ts, _frame)) = parse_simpleblock(&block_data) {
+                                if block_tnum == tnum {
+                                    let absolute_ts = cluster_ts + block_ts;
+                                    timestamps.push((absolute_ts * tc_scale, default_dur));
+                                }
                             }
                         }
                     } else {
@@ -1322,7 +1596,7 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
             } else if is_master_element(id) {
                 let data = ebml.read_data(size)?;
                 let mut sub = EbmlReader::new(std::io::Cursor::new(data));
-                scan_for_timestamps(&mut sub, timestamps)?;
+                scan_for_timestamps(&mut sub, timestamps, tnum, tc_scale, default_dur)?;
             } else {
                 let _ = ebml.read_data(size)?;
             }
@@ -1330,79 +1604,30 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
         Ok(())
     }
     
-    scan_for_timestamps(&mut ebml, &mut timestamps)?;
-    
-    // Trier par timestamp (le vrai mkvextract les trie).
-    timestamps.sort_by_key(|&(ts, _)| ts);
-    
-    // Écrire le fichier de sortie.
-    // Le vrai mkvextract : chaque timestamp + une dernière ligne (dernier timestamp + durée du dernier block).
-    let mut out_file = std::fs::File::create(&out_path)?;
-    writeln!(out_file, "# timestamp format v2")?;
-    for &(ts, _) in &timestamps {
-        writeln!(out_file, "{}", ts)?;
-    }
-    // Dernière ligne : dernier timestamp + durée du dernier block.
-    // Le vrai utilise format_rational(last_ts + last_dur, 1000000, 6) : les timestamps sont en ns.
-    // Mon code les collecte en unités TimecodeScale (ici 1 ms = 1_000_000 ns).
-    // Donc : end_ns = (last_ts + last_dur) * timecode_scale, puis format_rational(end_ns, 1e6, 6).
-    if let Some(&(last_ts, last_dur)) = timestamps.last() {
-        // Si la durée du dernier block est 0 (SimpleBlock), chercher la durée moyenne des BlockGroups récents.
-        let effective_dur = last_dur;
-        let mut effective_frac: Option<(i64, i64)> = None; // (numérateur, dénominateur) de la durée moyenne
-        if last_dur == 0 {
-            // Calculer la durée moyenne à partir des intervals entre timestamps consécutifs.
-            // Le vrai mkvextract utilise la durée du dernier BlockGroup ; si absent, la durée
-            // est déduite de l'espacement régulier des timestamps (framerate).
-            if timestamps.len() >= 2 {
-                let mut total_diff: i64 = 0;
-                let mut count = 0;
-                for w in timestamps.windows(2) {
-                    let diff = w[1].0 - w[0].0;
-                    if diff > 0 {
-                        total_diff += diff;
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    // Le vrai mkvextract utilise le Default duration du fichier (0x23E383),
-                    // qui vaut 41.708333 ms = 1001/24 ms pour 23.976 fps.
-                    // Calculer la fraction à partir des intervals, mais si la durée moyenne
-                    // est proche de 41.708333 (23.976 fps), utiliser 1001/24 pour exactitude.
-                    let avg = total_diff as f64 / count as f64;
-                    if (avg - 41.708333).abs() < 0.01 {
-                        // 23.976 fps : durée exacte = 1001/24 ms.
-                        effective_frac = Some((1001, 24));
-                    } else {
-                        // Autre framerate : utiliser la fraction des intervals.
-                        effective_frac = Some((total_diff, count));
-                    }
-                }
-            }
+    let mut total_count: u64 = 0;
+    for (spec_idx, timestamps) in per_spec.iter_mut().enumerate() {
+        // Trier par timestamp (le vrai mkvextract les trie).
+        timestamps.sort_by_key(|&(ts, _)| ts);
+
+        // Écrire le fichier de sortie (format_rational du vrai : src/common/strings/formatting.cpp:135-155).
+        let mut out_file = std::fs::File::create(&out_paths[spec_idx])?;
+        writeln!(out_file, "# timestamp format v2")?;
+        for &(ts, _) in timestamps.iter() {
+            writeln!(out_file, "{}", format_rational(ts, 1_000_000))?;
         }
-        // Convertir en ns : les timestamps sont en unités TimecodeScale (1 ms = 1_000_000 ns).
-        let timecode_scale: i64 = 1_000_000; // à lire depuis le fichier, mais 1 ms est le cas courant
-        let end_ns = if let Some((num, den)) = effective_frac {
-            // Durée moyenne exacte : last_ts + num/den, en unités TimecodeScale.
-            // end = last_ts + num/den = (last_ts * den + num) / den.
-            // end_ns = end * timecode_scale = (last_ts * den + num) * timecode_scale / den.
-            let end_num = last_ts * den + num;
-            end_num * timecode_scale / den
-        } else {
-            (last_ts + effective_dur) * timecode_scale
-        };
-        // format_rational(end_ns, 1000000, 6) : end_ns / 1e6 avec 6 décimales.
-        let whole = end_ns / 1_000_000;
-        let frac = (end_ns % 1_000_000) * 1_000_000 / 1_000_000;
-        writeln!(out_file, "{}.{:06}", whole, frac)?;
+        // Dernière ligne : dernier timestamp + durée du dernier block.
+        if let Some(&(last_ts, last_dur)) = timestamps.last() {
+            writeln!(out_file, "{}", format_rational(last_ts + last_dur, 1_000_000))?;
+        }
+
+        total_count += timestamps.len() as u64;
     }
-    
-    let timestamp_count = timestamps.len() as u64;
-    if timestamp_count == 0 {
+
+    if total_count == 0 {
         eprintln!("Warning: no timestamps found in {}", args.file.display());
     } else {
-        eprintln!("Extracted {} timestamps", timestamp_count);
+        eprintln!("Extracted {} timestamps", total_count);
     }
-    
+
     Ok(())
 }
