@@ -28,6 +28,10 @@ pub struct MergeArgs {
     #[arg(short = 'q', long = "quiet")]
     pub quiet: bool,
 
+    /// verbosité accrue (mkvmerge : -v, --verbose).
+    #[arg(short = 'v', long = "verbose")]
+    pub verbose: bool,
+
     /// Identifier les fichiers source (format texte).
     #[arg(long = "identify")]
     pub identify: bool,
