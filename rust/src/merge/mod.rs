@@ -122,40 +122,63 @@ fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inpu
 }
 
 /// Sépare le contenu d'un Cluster en (timestamp, frames brutes).
-/// Le contenu = Timestamp (ID 0xE7, following) + SimpleBlock/BlockGroup...
+/// Le contenu peut commencer par un CRC-32 (ID 0xBF) puis le Timecode (ID 0xE7),
+/// puis les SimpleBlock/BlockGroup. On cherche le Timecode (0xE7) en sautant les éléments non-Timecode.
 fn split_cluster(data: &[u8]) -> Result<(i64, &[u8])> {
-    // Le premier élément est le Timestamp (ID 0xE7). On lit son ID (big-endian littéral),
-    // puis sa taille (VINT), puis sa valeur signée (big-endian), puis le reste = frames.
     let mut i = 0;
     if i >= data.len() { return Ok((0, &[])); }
 
-    // 1. ID du Timestamp (0xE7) : un seul octet 0xE7 (marqueur au bit 7, valeur 0x67).
-    //    L'ID 0xE7 tient sur 1 octet. La longueur d'un ID = nombre de zéros de poids
-    //    fort avant le premier 1, + 1. Pour 0xE7 (0b11100111), 0 zéros -> longueur 1.
-    let id_byte = data[i];
-    let id_len = if id_byte == 0 { 8 } else { id_byte.leading_zeros() + 1 } as usize;
-    i += id_len;
-    if i >= data.len() { return Ok((0, data)); }
+    // Chercher le Timecode (ID 0xE7) en sautant les éléments précédents (CRC-32, etc.).
+    // On parcourt les éléments jusqu'à trouver l'ID 0xE7.
+    let mut timecode_val: i64 = 0;
+    let mut timecode_found = false;
+    while i < data.len() {
+        let b = data[i];
+        if b == 0 { break; }
+        let zeros = b.leading_zeros();
+        let id_len = (zeros + 1) as usize;
+        if i + id_len > data.len() { break; }
+        // Décoder l'ID.
+        let mut id = 0u64;
+        for j in 0..id_len {
+            id = (id << 8) | data[i + j] as u64;
+        }
+        i += id_len;
+        if i >= data.len() { break; }
+        // Taille VINT.
+        let tb = data[i];
+        let tzeros = tb.leading_zeros();
+        let tlen = (tzeros + 1) as usize;
+        i += tlen;
+        if i > data.len() { break; }
+        // Décoder la taille.
+        let mut size = 0u64;
+        for j in 0..tlen {
+            size = (size << 8) | data[i - tlen + j] as u64;
+        }
+        let data_bits = (tlen as u32 * 8 - 1);
+        let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
+        size &= mask;
 
-    // 2. Taille du Timestamp (VINT). Même principe : longueur = leading_zeros+1.
-    let size_byte = data[i];
-    let size_len = if size_byte == 0 { 8 } else { size_byte.leading_zeros() + 1 } as usize;
-    i += size_len;
-    if i > data.len() { return Ok((0, data)); }
-
-    // 3. Valeur signée du Timestamp : `size_len` octets big-endian (marqueur inclus).
-    //    La valeur utile = size_len*7 bits après le marqueur. On lit size_len octets.
-    let mut val: i64 = 0;
-    let mut bytes_read = 0;
-    while i < data.len() && bytes_read < size_len {
-        val = (val << 8) | (data[i] as i64);
-        i += 1;
-        bytes_read += 1;
+        if id == 0xE7 && !timecode_found {
+            // C'est le Timecode : lire la valeur signée.
+            timecode_val = 0;
+            let mut bytes_read = 0;
+            while i < data.len() && bytes_read < tlen {
+                timecode_val = (timecode_val << 8) | (data[i] as i64);
+                i += 1;
+                bytes_read += 1;
+            }
+            timecode_found = true;
+            // Le reste à partir de i = frames.
+            return Ok((timecode_val, &data[i..]));
+        }
+        // Autre élément : passer les données.
+        i += size as usize;
     }
-    // Pour un entier signé VINT, la valeur est en complément à 2 sur size_len*7 bits.
-    // Mais comme on lit size_len octets entiers, on a déjà la valeur en big-endian.
-    // Ajuster le signe si nécessaire (le marqueur peut introduire un bit de signe).
-    Ok((val, &data[i.min(data.len())..]))
+
+    // Si aucun Timecode trouvé, retourner (0, data).
+    Ok((0, data))
 }
 
 fn build_track_entry(t: &crate::common::matroska::TrackInfo) -> Result<Vec<u8>> {
@@ -471,10 +494,11 @@ fn run_split(args: &MergeArgs) -> Result<()> {
                     match point {
                         SplitPoint::Duration(ns) => {
                             // Logique de l'oracle : packet.assigned_timestamp = m_frameno * m_default_duration + displacement.
-                            // On approxime avec frame_count * default_duration (ms).
+                            // On approxime avec frame_count * default_duration (ns).
+                            // NOTE : frame_count compte les BLOCKS, pas les frames réelles du codec.
                             if default_duration > 0 {
-                                let current_ts_ms = (frame_count as i64) * default_duration;
-                                if current_ts_ms >= *ns {
+                                let current_ts_ns = (frame_count as i64) * default_duration;
+                                if current_ts_ns >= *ns {
                                     should_split = true;
                                     break;
                                 }
@@ -517,6 +541,8 @@ fn run_split(args: &MergeArgs) -> Result<()> {
                 writer.write_cluster(timecode, frames)?;
                 bytes_in_current_file += frames.len() as u64 + 20; // Approximation de la taille du cluster.
                 // Compter les frames dans ce cluster en parcourant les SimpleBlocks (0xA3).
+                // NOTE : ceci compte les BLOCKS, pas les frames réelles du codec (AVC).
+                // Pour un split par durée fidèle à l'oracle, il faudrait parser le codec.
                 frame_count += count_simpleblocks(frames);
             }
 
@@ -537,7 +563,8 @@ fn run_split(args: &MergeArgs) -> Result<()> {
 }
 
 /// Compte le nombre de SimpleBlocks (ID 0xA3) dans la charge utile d'un cluster.
-/// Un SimpleBlock = ID VINT (0xA3, 1 octet) + taille VINT + données.
+/// Un SimpleBlock = ID VINT (0xA3) + taille VINT + données.
+/// Gère aussi les éléments CRC-32 (0xBF) et autres éléments en tête de cluster.
 fn count_simpleblocks(cluster_data: &[u8]) -> u64 {
     let mut count = 0u64;
     let mut i = 0;
@@ -548,53 +575,33 @@ fn count_simpleblocks(cluster_data: &[u8]) -> u64 {
         let zeros = b.leading_zeros();
         let id_len = (zeros + 1) as usize;
         if i + id_len > cluster_data.len() { break; }
-        // Décoder l'ID.
+        // Décoder l'ID (valeur brute, marqueur inclus).
         let mut id = 0u64;
         for j in 0..id_len {
             id = (id << 8) | cluster_data[i + j] as u64;
         }
-        // Retirer le marqueur (le ID réel a ses bits de marqueur ; on veut la valeur brute).
-        // En fait on veut savoir si c'est 0xA3 (SimpleBlock). L'ID 0xA3 en VINT : premier octet 0xA3 = 0b10100011, 1 zéro de poids fort -> length 2.
-        // Mais le ID stocké dans le fichier est 0xA3 sur 1 octet ? Non : 0xA3 a son marqueur au bit 7, donc length = 1 (0 zéros avant le premier 1 ? 0xA3 = 0b10100011, le premier 1 est au bit 7, donc 0 zéros -> length 1).
-        // Donc l'ID 0xA3 tient sur 1 octet.
+        // L'ID 0xA3 (SimpleBlock) tient sur 1 octet : 0xA3 = 0b10100011, marqueur au bit 7.
         if id == 0xA3 {
             count += 1;
-            // Passer l'ID et la taille.
-            i += id_len;
-            // Taille VINT.
-            if i >= cluster_data.len() { break; }
-            let tb = cluster_data[i];
-            let tzeros = tb.leading_zeros();
-            let tlen = (tzeros + 1) as usize;
-            i += tlen;
-            // Décoder la taille.
-            let mut size = 0u64;
-            for j in 0..tlen {
-                size = (size << 8) | cluster_data[i - tlen + j] as u64;
-            }
-            // Retirer le marqueur de la taille (VINT_DATA).
-            let data_bits = (tlen as u32 * 8 - 1);
-            let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
-            size &= mask;
-            // Passer les données.
-            i += size as usize;
-        } else {
-            // Autre élément : passer ID + taille + données.
-            i += id_len;
-            if i >= cluster_data.len() { break; }
-            let tb = cluster_data[i];
-            let tzeros = tb.leading_zeros();
-            let tlen = (tzeros + 1) as usize;
-            i += tlen;
-            let mut size = 0u64;
-            for j in 0..tlen {
-                size = (size << 8) | cluster_data[i - tlen + j] as u64;
-            }
-            let data_bits = (tlen as u32 * 8 - 1);
-            let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
-            size &= mask;
-            i += size as usize;
         }
+        // Passer l'ID.
+        i += id_len;
+        // Taille VINT.
+        if i >= cluster_data.len() { break; }
+        let tb = cluster_data[i];
+        let tzeros = tb.leading_zeros();
+        let tlen = (tzeros + 1) as usize;
+        i += tlen;
+        // Décoder la taille (VINT_DATA : bits après le marqueur).
+        let mut size = 0u64;
+        for j in 0..tlen {
+            size = (size << 8) | cluster_data[i - tlen + j] as u64;
+        }
+        let data_bits = (tlen as u32 * 8 - 1);
+        let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
+        size &= mask;
+        // Passer les données.
+        i += size as usize;
     }
     count
 }
@@ -630,10 +637,8 @@ fn parse_split_args(specs: &[String]) -> Result<Option<Vec<SplitPoint>>> {
             // Durée en secondes (ex: 10s).
             let num_str = &spec_lower[..spec_lower.len()-1];
             if let Ok(secs) = num_str.parse::<f64>() {
-                // Convertir en millisecondes pour comparaison avec les timestamps Matroska.
-                // NOTE: Les timestamps Matroska sont en unités de l'horodatage du fichier (pas nécessairement ms).
-                // Pour l'instant, on utilise une valeur arbitraire grande pour forcer le split.
-                points.push(SplitPoint::Duration((secs * 1000.0) as i64));
+                // Convertir en nanosecondes pour comparaison avec default_duration (qui est en ns).
+                points.push(SplitPoint::Duration((secs * 1_000_000_000.0) as i64));
             } else {
                 eprintln!("Avertissement : durée --split invalide : {}", spec);
             }
