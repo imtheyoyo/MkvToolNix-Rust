@@ -80,6 +80,22 @@ pub struct MergeArgs {
     /// Ne pas copier de boutons (mkvmerge : -B, --no-buttons).
     #[arg(short = 'B', long = "no-buttons")]
     pub no_buttons: bool,
+
+    /// Fichier de chapitres à lire (mkvmerge : --chapters).
+    #[arg(long = "chapters")]
+    pub chapters_file: Option<PathBuf>,
+
+    /// Ne pas garder les chapitres du fichier source (mkvmerge : --no-chapters).
+    #[arg(long = "no-chapters")]
+    pub no_chapters: bool,
+
+    /// Langue des chapitres (mkvmerge : --chapter-language).
+    #[arg(long = "chapter-language")]
+    pub chapter_language: Option<String>,
+
+    /// Charset pour un fichier de chapitres simple (mkvmerge : --chapter-charset).
+    #[arg(long = "chapter-charset")]
+    pub chapter_charset: Option<String>,
 }
 
 pub fn run(args: MergeArgs) -> Result<()> {
