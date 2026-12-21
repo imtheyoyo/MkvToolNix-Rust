@@ -30,7 +30,7 @@
 ## 🚧 Modules en cours
 
 ### mkvmerge --split — taille OK, durée partiel, templates OK
-**Commit** : `65c2c8b`
+**Commit** : `e494730`
 
 #### Ce qui fonctionne
 - **Split par taille** : `--split 1k`, `--split 100k`, `--split 1M`
@@ -42,6 +42,9 @@
 - **Formats supportés** : taille (1k, 100k, 1M), durée (10s, 00:00:10), frames:N, timestamps:N,M
 - **Sélection de pistes** : `-a`/`-A`, `-d`/`-D`, `-s`/`-S`, `-b`/`-B` fonctionnelles (correspond à l'oracle)
 - **Chapitres** : options `--chapters`, `--no-chapters`, `--chapter-language`, `--chapter-charset` ajoutées (logique à implémenter)
+- **Langue par défaut** : `--default-language` implémenté (applique la langue aux pistes 'und' ou vides)
+- **Verbose** : `-v`/`--verbose` option ajoutée (acceptée mais pas encore utilisée)
+- **Autres options** : `--date`, `--disable-lacing`, `--deterministic`, `--default-duration`, `--cluster-length` ajoutées (logique à implémenter)
 
 #### Ce qui ne fonctionne pas encore
 - **Split par durée** : `--split 10s`, `--split 00:00:10`
