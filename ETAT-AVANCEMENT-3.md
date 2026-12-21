@@ -41,9 +41,13 @@
 #### Ce qui ne fonctionne pas encore
 - **Split par durée** : `--split 10s`, `--split 00:00:10`
   - **Problème** : les samples Matroska ont un seul cluster avec des timestamps en ms, mais la différence max est très faible (83 ms pour sample_640x360, bien en dessous de 10s)
-  - **Comportement de l'oracle** : split à des timestamps internes (8.342s, 10.427s, 20.854s) qui ne dépendent pas des timestamps des clusters mais d'une autre source (probablement les timestamps des frames dans le codec)
+  - **Comportement de l'oracle** : split à des timestamps internes (8.342s, 10.427s, 20.854s) qui ne dépendent pas des timestamps des clusters mais d'une autre source
+  - **Logique interne découverte** : `packet.assigned_timestamp = m_frameno * m_default_duration + m_tcsync.displacement` (timestamp_factory.cpp)
+    - Les timestamps des packets sont calculés comme : `frame_number * default_duration + displacement`
+    - Le `default_duration` vient de la piste (TrackEntry dans le segment Tracks)
+    - Le `displacement` vient du `tcsync` (timestamp sync)
   - **Exemple** : sample_1280x720.mkv a un seul cluster mais l'oracle split à 10.427s et 20.854s ; sample_640x360.mkv a un seul cluster mais l'oracle split à 8.342s
-  - **Solution** : comprendre la logique interne de mkvmerge pour les timestamps des frames (pas des clusters)
+  - **Solution** : lire le `default_duration` de chaque piste vidéo, compter le nombre de frames, et calculer les timestamps comme `frame_number * default_duration`
 - **Split par frames** : `--split frames:0,100,200`
   - Non testé contre l'oracle
 - **Split par timestamps** : `--split timestamps:1000,2000`
