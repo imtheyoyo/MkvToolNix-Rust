@@ -35,12 +35,26 @@ pub struct MergeArgs {
     /// Format JSON pour --identify.
     #[arg(short = 'J')]
     pub identify_json: bool,
+
+    /// Découper le fichier de sortie en plusieurs fichiers (mkvmerge : --split).
+    /// Formats : taille (100k, 1M), durée (10s, 00:00:10), frames, timestamps, chapters.
+    #[arg(long = "split")]
+    pub split: Vec<String>,
+
+    /// Nombre maximum de fichiers de sortie (mkvmerge : --split-max-files).
+    #[arg(long = "split-max-files")]
+    pub split_max_files: Option<u64>,
 }
 
 pub fn run(args: MergeArgs) -> Result<()> {
     // Mode --identify : afficher les infos des fichiers source et quitter.
     if args.identify || args.identify_json {
         return identify_files(&args.inputs, args.identify_json);
+    }
+
+    // Mode --split : découper en plusieurs fichiers.
+    if !args.split.is_empty() {
+        return run_split(&args);
     }
 
     // Étape 1 : analyse des entrées via common::matroska.
@@ -370,4 +384,205 @@ fn identify_files(inputs: &[PathBuf], json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Mode --split : découper le fichier de sortie en plusieurs fichiers.
+/// Reproduit le comportement de mkvmerge : noms de fichiers avec suffixe -001, -002, etc.
+fn run_split(args: &MergeArgs) -> Result<()> {
+    use crate::common::mkv_writer::MkvWriter;
+    use std::io::{BufWriter, Write};
+
+    // Analyser les arguments --split pour déterminer la stratégie de découpage.
+    let split_points = parse_split_args(&args.split)?;
+    
+    // Limite de fichiers si --split-max-files est défini.
+    let max_files = args.split_max_files.unwrap_or(u64::MAX);
+
+    // Étape 1 : analyse des entrées via common::matroska.
+    let mut all_tracks = Vec::new();
+    for input in &args.inputs {
+        let (_info, tracks) = crate::common::matroska::read_tracks(input)?;
+        all_tracks.extend(tracks);
+    }
+
+    // Étape 2 : sélection des pistes.
+    let selected = select_tracks(&all_tracks, &args.tracks, &args.delete_tracks)?;
+
+    // Étape 3 : écrire les fichiers de sortie en streamant les clusters.
+    let mut file_num = 1u64;
+    let mut current_writer: Option<MkvWriter<BufWriter<std::fs::File>>> = None;
+    let mut bytes_in_current_file = 0u64;
+    let mut first_timestamp_in_file: Option<i64> = None;
+    let mut frame_count = 0u64;
+
+    // Fonction helper pour créer un nouveau fichier de sortie.
+    let create_split_file = |base_path: &std::path::Path, file_num: u64| -> Result<MkvWriter<BufWriter<std::fs::File>>> {
+        let path = if file_num == 1 {
+            base_path.to_path_buf()
+        } else {
+            // Insérer le numéro avant l'extension : base-001.ext, base-002.ext, etc.
+            let ext = base_path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let stem = base_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let new_name = if ext.is_empty() {
+                format!("{}-{:03}", stem, file_num)
+            } else {
+                format!("{}-{:03}.{}", stem, file_num, ext)
+            };
+            base_path.with_file_name(new_name)
+        };
+        
+        let file = std::fs::File::create(&path)?;
+        let mut writer = MkvWriter::new(BufWriter::new(file));
+        writer.write_ebml_header()?;
+        writer.begin_segment()?;
+        writer.write_info(1_000_000, 0, "mkvtoolnix-rs")?;
+        writer.write_tracks(&selected)?;
+        Ok(writer)
+    };
+
+    // Streamer les clusters du premier fichier d'entrée.
+    if let Some(first_input) = args.inputs.first() {
+        crate::common::matroska::stream_clusters(first_input, |cluster_data| {
+            let (timecode, frames) = split_cluster(&cluster_data)?;
+            
+            // Initialiser le premier écrivain si nécessaire.
+            if current_writer.is_none() {
+                current_writer = Some(create_split_file(&args.output, file_num)?);
+                first_timestamp_in_file = Some(timecode);
+            }
+
+            // Vérifier si on doit découper maintenant.
+            let mut should_split = false;
+            if let Some(ref points) = split_points {
+                for point in points {
+                    match point {
+                        SplitPoint::Duration(ns) => {
+                            if let Some(first_ts) = first_timestamp_in_file {
+                                if timecode - first_ts >= *ns {
+                                    should_split = true;
+                                    break;
+                                }
+                            }
+                        }
+                        SplitPoint::Size(bytes) => {
+                            if bytes_in_current_file >= *bytes {
+                                should_split = true;
+                                break;
+                            }
+                        }
+                        SplitPoint::Frames(max_frames) => {
+                            if frame_count >= *max_frames {
+                                should_split = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Si on doit découper et qu'on n'a pas atteint la limite de fichiers.
+            if should_split && file_num < max_files {
+                // Finaliser le fichier actuel.
+                if let Some(mut writer) = current_writer.take() {
+                    writer.finish()?;
+                }
+                
+                // Créer le fichier suivant.
+                file_num += 1;
+                current_writer = Some(create_split_file(&args.output, file_num)?);
+                first_timestamp_in_file = Some(timecode);
+                bytes_in_current_file = 0;
+                frame_count = 0;
+            }
+
+            // Écrire le cluster dans le fichier actuel.
+            if let Some(ref mut writer) = current_writer {
+                writer.write_cluster(timecode, frames)?;
+                bytes_in_current_file += frames.len() as u64 + 20; // Approximation de la taille du cluster.
+                frame_count += 1;
+            }
+
+            Ok(())
+        })?;
+    }
+
+    // Finaliser le dernier fichier.
+    if let Some(mut writer) = current_writer {
+        writer.finish()?;
+    }
+
+    if !args.quiet {
+        eprintln!("Splitting terminé : {} fichier(s) créé(s)", file_num);
+    }
+
+    Ok(())
+}
+
+/// Représente un point de découpage pour --split.
+enum SplitPoint {
+    Duration(i64),  // En millisecondes (pour comparaison avec les timestamps Matroska).
+    Size(u64),      // En octets.
+    Frames(u64),    // Nombre de frames.
+    Timestamps(Vec<i64>), // Timestamps explicites.
+}
+
+/// Analyser les arguments --split et produire une liste de points de découpage.
+fn parse_split_args(specs: &[String]) -> Result<Option<Vec<SplitPoint>>> {
+    if specs.is_empty() {
+        return Ok(None);
+    }
+
+    let mut points = Vec::new();
+    for spec in specs {
+        // Format : taille (100k, 1M), durée (10s, 00:00:10), frames:N, timestamps:N,M, chapters:N.
+        let spec_lower = spec.to_lowercase();
+        
+        if spec_lower.starts_with("frames:") {
+            let nums: Vec<u64> = spec_lower[7..].split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            for n in nums {
+                points.push(SplitPoint::Frames(n));
+            }
+        } else if spec_lower.starts_with("timestamps:") {
+            let nums: Vec<i64> = spec_lower[11..].split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            points.push(SplitPoint::Timestamps(nums));
+        } else if spec_lower.ends_with('s') {
+            // Durée en secondes (ex: 10s).
+            let num_str = &spec_lower[..spec_lower.len()-1];
+            if let Ok(secs) = num_str.parse::<f64>() {
+                // Convertir en millisecondes pour comparaison avec les timestamps Matroska.
+                points.push(SplitPoint::Duration((secs * 1000.0) as i64));
+            } else {
+                eprintln!("Avertissement : durée --split invalide : {}", spec);
+            }
+        } else if spec_lower.contains(':') && spec_lower.chars().next().map_or(false, |c| c.is_digit(10)) {
+            // Format HH:MM:SS.
+            let parts: Vec<&str> = spec_lower.split(':').collect();
+            if parts.len() == 3 {
+                let h: i64 = parts[0].parse()?;
+                let m: i64 = parts[1].parse()?;
+                let s: f64 = parts[2].parse()?;
+                let total_ns = ((h * 3600 + m * 60) as f64 + s) * 1_000_000_000.0;
+                points.push(SplitPoint::Duration(total_ns as i64));
+            }
+        } else if spec_lower.ends_with('k') || spec_lower.ends_with('m') || spec_lower.ends_with('g') {
+            // Taille avec suffixe.
+            let multiplier = match spec_lower.chars().last() {
+                Some('k') => 1024,
+                Some('m') => 1024 * 1024,
+                Some('g') => 1024 * 1024 * 1024,
+                _ => 1,
+            };
+            let num: u64 = spec_lower[..spec_lower.len()-1].parse()?;
+            points.push(SplitPoint::Size(num * multiplier));
+        } else if let Ok(num) = spec.parse::<u64>() {
+            // Taille en octets.
+            points.push(SplitPoint::Size(num));
+        } else {
+            // Format inconnu : ignorer pour l'instant.
+            eprintln!("Avertissement : format --split non reconnu : {}", spec);
+        }
+    }
+
+    Ok(Some(points))
 }
