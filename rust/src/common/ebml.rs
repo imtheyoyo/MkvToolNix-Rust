@@ -85,6 +85,8 @@ impl<R: Read> EbmlReader<R> {
             bail!("VINT EBML invalide : premier octet nul");
         }
         // k = nombre de zéros de poids fort du premier octet ; total = k + 1.
+        // Attention : leading_zeros() compte depuis le bit 7 (MSB), pas depuis le bit 0.
+        // Pour 0xBF (0b10111111), il y a 1 zéro de poids fort -> k=1, total=2. C'est correct.
         let k = first.leading_zeros();
         let total = k as usize + 1;
         let mut bytes = vec![0u8; total];

@@ -401,10 +401,19 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     // Étape 1 : analyse des entrées via common::matroska.
     let mut all_tracks = Vec::new();
     let mut timecode_scale = 1_000_000u64; // Valeur par défaut : 1 ms
+    let mut default_duration = 0i64; // Durée par défaut d'une frame (ms), pour le split par durée
     for input in &args.inputs {
         let (info, tracks) = crate::common::matroska::read_tracks(input)?;
         if info.timecode_scale > 0 {
             timecode_scale = info.timecode_scale;
+        }
+        // Utiliser le default_duration de la première piste vidéo trouvée.
+        for t in &tracks {
+            if t.track_type == 1 { // video
+                if default_duration == 0 && t.default_duration > 0 {
+                    default_duration = t.default_duration as i64;
+                }
+            }
         }
         all_tracks.extend(tracks);
     }
@@ -461,11 +470,11 @@ fn run_split(args: &MergeArgs) -> Result<()> {
                 for point in points {
                     match point {
                         SplitPoint::Duration(ns) => {
-                            if let Some(first_ts) = first_timestamp_in_file {
-                                // Convertir les timestamps en ms using the timecode scale.
-                                let current_ts_ms = crate::common::pure_streams::tscale_to_ms(timecode, timecode_scale) as i64;
-                                let first_ts_ms = crate::common::pure_streams::tscale_to_ms(first_ts, timecode_scale) as i64;
-                                if current_ts_ms - first_ts_ms >= *ns {
+                            // Logique de l'oracle : packet.assigned_timestamp = m_frameno * m_default_duration + displacement.
+                            // On approxime avec frame_count * default_duration (ms).
+                            if default_duration > 0 {
+                                let current_ts_ms = (frame_count as i64) * default_duration;
+                                if current_ts_ms >= *ns {
                                     should_split = true;
                                     break;
                                 }
@@ -507,7 +516,8 @@ fn run_split(args: &MergeArgs) -> Result<()> {
             if let Some(ref mut writer) = current_writer {
                 writer.write_cluster(timecode, frames)?;
                 bytes_in_current_file += frames.len() as u64 + 20; // Approximation de la taille du cluster.
-                frame_count += 1;
+                // Compter les frames dans ce cluster en parcourant les SimpleBlocks (0xA3).
+                frame_count += count_simpleblocks(frames);
             }
 
             Ok(())
@@ -524,6 +534,69 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Compte le nombre de SimpleBlocks (ID 0xA3) dans la charge utile d'un cluster.
+/// Un SimpleBlock = ID VINT (0xA3, 1 octet) + taille VINT + données.
+fn count_simpleblocks(cluster_data: &[u8]) -> u64 {
+    let mut count = 0u64;
+    let mut i = 0;
+    while i < cluster_data.len() {
+        // Lire l'ID (VINT).
+        let b = cluster_data[i];
+        if b == 0 { break; }
+        let zeros = b.leading_zeros();
+        let id_len = (zeros + 1) as usize;
+        if i + id_len > cluster_data.len() { break; }
+        // Décoder l'ID.
+        let mut id = 0u64;
+        for j in 0..id_len {
+            id = (id << 8) | cluster_data[i + j] as u64;
+        }
+        // Retirer le marqueur (le ID réel a ses bits de marqueur ; on veut la valeur brute).
+        // En fait on veut savoir si c'est 0xA3 (SimpleBlock). L'ID 0xA3 en VINT : premier octet 0xA3 = 0b10100011, 1 zéro de poids fort -> length 2.
+        // Mais le ID stocké dans le fichier est 0xA3 sur 1 octet ? Non : 0xA3 a son marqueur au bit 7, donc length = 1 (0 zéros avant le premier 1 ? 0xA3 = 0b10100011, le premier 1 est au bit 7, donc 0 zéros -> length 1).
+        // Donc l'ID 0xA3 tient sur 1 octet.
+        if id == 0xA3 {
+            count += 1;
+            // Passer l'ID et la taille.
+            i += id_len;
+            // Taille VINT.
+            if i >= cluster_data.len() { break; }
+            let tb = cluster_data[i];
+            let tzeros = tb.leading_zeros();
+            let tlen = (tzeros + 1) as usize;
+            i += tlen;
+            // Décoder la taille.
+            let mut size = 0u64;
+            for j in 0..tlen {
+                size = (size << 8) | cluster_data[i - tlen + j] as u64;
+            }
+            // Retirer le marqueur de la taille (VINT_DATA).
+            let data_bits = (tlen as u32 * 8 - 1);
+            let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
+            size &= mask;
+            // Passer les données.
+            i += size as usize;
+        } else {
+            // Autre élément : passer ID + taille + données.
+            i += id_len;
+            if i >= cluster_data.len() { break; }
+            let tb = cluster_data[i];
+            let tzeros = tb.leading_zeros();
+            let tlen = (tzeros + 1) as usize;
+            i += tlen;
+            let mut size = 0u64;
+            for j in 0..tlen {
+                size = (size << 8) | cluster_data[i - tlen + j] as u64;
+            }
+            let data_bits = (tlen as u32 * 8 - 1);
+            let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
+            size &= mask;
+            i += size as usize;
+        }
+    }
+    count
 }
 
 /// Représente un point de découpage pour --split.
