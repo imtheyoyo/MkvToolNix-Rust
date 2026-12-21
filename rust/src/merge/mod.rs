@@ -116,6 +116,14 @@ pub struct MergeArgs {
     /// Sortie déterministe (mkvmerge : --deterministic).
     #[arg(long = "deterministic")]
     pub deterministic: bool,
+
+    /// Durée par défaut des frames (mkvmerge : --default-duration).
+    #[arg(long = "default-duration")]
+    pub default_duration: Option<String>,
+
+    /// Longueur des clusters en octets (mkvmerge : --cluster-length).
+    #[arg(long = "cluster-length")]
+    pub cluster_length: Option<String>,
 }
 
 pub fn run(args: MergeArgs) -> Result<()> {
