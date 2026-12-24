@@ -162,9 +162,9 @@ Le splitting par taille fonctionne et produit les bons noms de fichiers. La proc
 2. **Décodage VINT** : réutilisation du parser EBML du projet au lieu d'un décodeur maison fautif.
 3. **Split par durée** : comparaison `(frame_count - 1) * default_duration` à la cible pour correspondre au timestamp du dernier block écrit.
 
-### 📊 Matrice `--split` par durée (après correction keyframe)
+### 📊 Matrice `--split` par durée (état final — commit a36de0c)
 
-**Samples sans audio : 24/24 conformes** ✓
+**Samples sans audio : 24/24 conformes** ✓ (6 samples × 4 durées)
 
 | Sample | 1s | 5s | 10s | 00:00:10 |
 |--------|----|----|-----|----------|
@@ -177,17 +177,26 @@ Le splitting par taille fonctionne et produit les bons noms de fichiers. La proc
 
 **Samples avec audio : décalage connu** ✗
 
-| Sample | 1s | 10s |
-|--------|----|----|
-| sample_960x400_ocean_with_audio | 23 vs 22 (+1) | 23 vs 4 |
-| sample_1280x720_surfing_with_audio | 57 vs 56 (+1) | 56 vs 16 |
+| Sample | 1s | 5s | 10s |
+|--------|----|----|----|
+| sample_960x400_ocean_with_audio | 23 vs 22 (+1) | — | 23 vs 4 |
+| sample_1280x720_surfing_with_audio | 57 vs 56 (+1) | — | 56 vs 16 |
 
-**Cause racine du décalage audio** : l'oracle utilise `first_timestamp_in_file` (timestamp réel du premier packet du fichier courant) et le réinitialise après un split (cluster_helper.cpp:256, 514-515). Ma reproduction approxime avec un compteur de frameno (`file_start_original_frameno`) qui n'est pas réinitialisé, ce qui fait que la condition `keyframe_ts >= duration` reste vraie pour tous les keyframes suivants → sur-découpe pour les fichiers avec audio.
+### 🔬 Analyse du décalage audio (session du 24 décembre)
 
-**Correctif appliqué pour les samples sans audio** :
+**Cause racine** : l'oracle (`cluster_helper.cpp`) traite les packets **un par un** et split **au moment exact** du keyframe déclencheur (`split_if_necessary` appelé par packet). Mon code écrit le **cluster entier** puis vérifie — ce qui ne correspond pas quand un keyframe est au milieu d'un cluster.
+
+De plus, l'oracle re-baseline `first_timestamp_in_file` après chaque split (ligne 256: `= -1`, puis ligne 514-515: redéfini au premier packet du nouveau fichier). Tests effectués :
+- Sans réinitialisation (état commité a36de0c) : sans audio 24/24 ✓, audio +1 (1s) / sur-découpe (10s)
+- Avec réinitialisation naïve (`file_start_original_frameno = original_frameno`) : dégrade tout (ocean 1s: 12 vs 22, 1280x720 10s: 2 vs 3)
+
+**Correctif nécessaire** : parser les SimpleBlocks un par un et split au moment exact du keyframe déclencheur, en reproduisant la re-baseline de `first_timestamp_in_file`. Cela nécessite une restructuration de la boucle principale (traiter les blocks individuellement au lieu des clusters entiers).
+
+**Correctifs appliqués pour les samples sans audio** (commit a36de0c) :
 1. `count_avc_frames_in_cluster` retourne `(total_frames, keyframes)` et ne compte que les keyframes (bit 0x80 des flags) de la piste vidéo (`video_track_number`).
-2. Le décodage du track number VINT masque le marqueur (`data[0] & ((1 << (8 - tn_len)) - 1)`).
-3. La condition de durée utilise `(cluster_original_frameno - file_start_original_frameno) * default_duration`.
+2. Décodage du track number VINT du SimpleBlock : masquer le marqueur (`data[0] & ((1 << (8 - tn_len)) - 1)`).
+3. Condition de durée : `(cluster_original_frameno - file_start_original_frameno) * default_duration >= cible`, calquée sur `assigned_timestamp - first_timestamp_in_file - point` (cluster_helper.cpp:187-190).
+4. `original_frameno` suit le frameno original du fichier source (jamais réinitialisé) ; `file_start_original_frameno` reste à 0.
 
 ### ✅ Autres améliorations
 - Sélection de pistes : 6/6 conforme (commit `2a5d6c7`).
