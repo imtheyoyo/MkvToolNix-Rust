@@ -814,7 +814,6 @@ fn count_avc_frames_in_cluster(cluster_data: &[u8], video_track_number: Option<u
         };
         if id == 0xA3 {
             // SimpleBlock : contenu = track number VINT, timestamp (2o signed), flags (1o), données.
-            total += 1;
             let data = match reader.read_data(size) {
                 Ok(d) => d,
                 Err(_) => break,
@@ -833,12 +832,17 @@ fn count_avc_frames_in_cluster(cluster_data: &[u8], video_track_number: Option<u
                 if data.len() >= tn_len + 3 {
                     let flags = data[tn_len + 2];
                     // Ne compter que la piste vidéo si un track number est fourni.
+                    // IMPORTANT : le frameno de l'oracle (m_frameno) est par piste vidéo,
+                    // pas global — il ne compte que les blocks vidéo.
                     let is_video_track = match video_track_number {
                         Some(vtn) => tn == vtn,
                         None => true,
                     };
-                    if flags & 0x80 != 0 && is_video_track {
-                        keyframes += 1;
+                    if is_video_track {
+                        total += 1;
+                        if flags & 0x80 != 0 {
+                            keyframes += 1;
+                        }
                     }
                 }
             }

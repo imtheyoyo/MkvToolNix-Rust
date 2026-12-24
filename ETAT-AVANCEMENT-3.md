@@ -175,28 +175,23 @@ Le splitting par taille fonctionne et produit les bons noms de fichiers. La proc
 | sample_2560x1440 | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ |
 | sample_3840x2160 | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ | 3/3 ✓ |
 
-**Samples avec audio : décalage connu** ✗
+**Samples avec audio : amélioration partielle** ✓/✗
 
 | Sample | 1s | 5s | 10s |
 |--------|----|----|----|
-| sample_960x400_ocean_with_audio | 23 vs 22 (+1) | — | 23 vs 4 |
-| sample_1280x720_surfing_with_audio | 57 vs 56 (+1) | — | 56 vs 16 |
+| sample_960x400_ocean_with_audio | 23 vs 22 (+1) | 23 vs 8 | 19 vs 4 |
+| sample_1280x720_surfing_with_audio | **56 vs 56 ✓** | 56 vs 27 | 56 vs 16 |
 
-### 🔬 Analyse du décalage audio (session du 24 décembre)
+**Amélioration clé (cette session)** : `count_avc_frames_in_cluster` ne compte plus `total_frames` que pour la piste vidéo. Avant, il comptait tous les SimpleBlocks (vidéo + audio), ce qui décalait les framenos des keyframes vidéo. L'oracle utilise `m_frameno` **par piste vidéo** (timestamp_factory.cpp:563), pas global. Correction : `total += 1` est maintenant dans le bloc `if is_video_track`.
 
-**Cause racine** : l'oracle (`cluster_helper.cpp`) traite les packets **un par un** et split **au moment exact** du keyframe déclencheur (`split_if_necessary` appelé par packet). Mon code écrit le **cluster entier** puis vérifie — ce qui ne correspond pas quand un keyframe est au milieu d'un cluster.
+Résultat : surfing 1s passe de 57 vs 56 à **56 vs 56 ✓**.
 
-De plus, l'oracle re-baseline `first_timestamp_in_file` après chaque split (ligne 256: `= -1`, puis ligne 514-515: redéfini au premier packet du nouveau fichier). Tests effectués :
-- Sans réinitialisation (état commité a36de0c) : sans audio 24/24 ✓, audio +1 (1s) / sur-découpe (10s)
-- Avec réinitialisation naïve (`file_start_original_frameno = original_frameno`) : dégrade tout (ocean 1s: 12 vs 22, 1280x720 10s: 2 vs 3)
+**Reste à faire pour les cas audio restants** : l'oracle traite les packets un par un et split au moment exact du keyframe (le keyframe déclencheur va dans le **nouveau** fichier, pas dans l'ancien — cluster_helper.cpp:278-280). Mon code écrit le cluster entier puis split. De plus, l'oracle re-baseline `first_timestamp_in_file` après chaque split. Et surtout : **le contenu des fichiers diffère même pour les samples sans audio** (merge de base : 572303 vs 578245 octets) car `write_cluster_raw` recopie les clusters bruts au lieu de les reconstruire comme le fait l'oracle via `render()`.
 
-**Correctif nécessaire** : parser les SimpleBlocks un par un et split au moment exact du keyframe déclencheur, en reproduisant la re-baseline de `first_timestamp_in_file`. Cela nécessite une restructuration de la boucle principale (traiter les blocks individuellement au lieu des clusters entiers).
-
-**Correctifs appliqués pour les samples sans audio** (commit a36de0c) :
-1. `count_avc_frames_in_cluster` retourne `(total_frames, keyframes)` et ne compte que les keyframes (bit 0x80 des flags) de la piste vidéo (`video_track_number`).
-2. Décodage du track number VINT du SimpleBlock : masquer le marqueur (`data[0] & ((1 << (8 - tn_len)) - 1)`).
-3. Condition de durée : `(cluster_original_frameno - file_start_original_frameno) * default_duration >= cible`, calquée sur `assigned_timestamp - first_timestamp_in_file - point` (cluster_helper.cpp:187-190).
-4. `original_frameno` suit le frameno original du fichier source (jamais réinitialisé) ; `file_start_original_frameno` reste à 0.
+**Correctifs appliqués (cette session + commit a36de0c)** :
+1. `count_avc_frames_in_cluster` ne compte que les keyframes (bit 0x80) et seulement les blocks de la piste vidéo (`video_track_number`), avec masquage correct du marqueur VINT du track number.
+2. `total_frames` ne compte que les blocks vidéo (pas l'audio).
+3. Condition de durée : `(cluster_original_frameno - file_start_original_frameno) * default_duration >= cible`.
 
 ### ✅ Autres améliorations
 - Sélection de pistes : 6/6 conforme (commit `2a5d6c7`).
