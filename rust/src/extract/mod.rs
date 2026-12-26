@@ -901,13 +901,13 @@ fn run_chapters_mode(args: ExtractArgs) -> Result<()> {
             let (size, _size_unknown) = match ebml.read_element_size() { Ok(v) => v, Err(_) => break };
 
             match id {
-                crate::common::ids::CHAPTERS_ID | 0x1043a770 => {
+                crate::common::ids::CHAPTERS_ID => {
                     // ChapterSegments (spéc. obsolète) : contient des ChapterSegmentEdition -> on les parse comme des chapitres.
                     let data = ebml.read_data(size)?;
                     let mut sub = EbmlReader::new(std::io::Cursor::new(data));
                     parse_level(&mut sub, editions, current_edition, current_chapter, current_display)?;
                 }
-                crate::common::ids::EDITION_ENTRY_ID | 0x45b9 => {
+                crate::common::ids::EDITION_ENTRY_ID => {
                     // Nouvelle EditionEntry
                     let ed = EditionData::default();
                     *current_edition = Some(ed);
@@ -918,7 +918,7 @@ fn run_chapters_mode(args: ExtractArgs) -> Result<()> {
                         editions.push(ed);
                     }
                 }
-                crate::common::ids::CHAPTER_ATOM_ID | 0xb6 => {
+                crate::common::ids::CHAPTER_ATOM_ID => {
                     // ChapterAtom
                     let ch = ChapterData::default();
                     *current_chapter = Some(ch);
@@ -931,7 +931,7 @@ fn run_chapters_mode(args: ExtractArgs) -> Result<()> {
                         }
                     }
                 }
-                crate::common::ids::CHAPTER_UID_ID | crate::common::ids::EDITION_UID_ID | 0x73c4 | 0x45bc => {
+                crate::common::ids::CHAPTER_UID_ID | crate::common::ids::EDITION_UID_ID => {
                     // ChapterUID / EditionUID : UID 8 octets big-endian
                     let d = ebml.read_data(size)?;
                     let mut v = 0u64;
@@ -942,13 +942,13 @@ fn run_chapters_mode(args: ExtractArgs) -> Result<()> {
                         if let Some(ed) = current_edition.as_mut() { ed.uid = v; }
                     }
                 }
-                crate::common::ids::CHAPTER_TIME_START_ID | 0x91 => {
+                crate::common::ids::CHAPTER_TIME_START_ID => {
                     let d = ebml.read_data(size)?;
                     let mut v = 0u64;
                     for &b in &d { v = (v << 8) | b as u64; }
                     if let Some(ch) = current_chapter.as_mut() { ch.time_start = v; }
                 }
-                crate::common::ids::CHAPTER_DISPLAY_ID | 0x80 => {
+                crate::common::ids::CHAPTER_DISPLAY_ID => {
                     // ChapterDisplay : contient ChapterString (0x85) et ChapterLanguage (0x437C).
                     let data = ebml.read_data(size)?;
                     let mut sub = EbmlReader::new(std::io::Cursor::new(data));
@@ -959,11 +959,11 @@ fn run_chapters_mode(args: ExtractArgs) -> Result<()> {
                         let cid = match sub.read_element_id() { Ok(v) => v, Err(_) => break };
                         let (cs, _) = match sub.read_element_size() { Ok(v) => v, Err(_) => break };
                         match cid {
-                            crate::common::ids::CHAPTER_STRING_ID | 0x85 => {
+                            crate::common::ids::CHAPTER_STRING_ID => {
                                 let d = sub.read_data(cs)?;
                                 s = String::from_utf8_lossy(&d).to_string();
                             }
-                            crate::common::ids::CHAPTER_LANGUAGE_ID | 0x437c => {
+                            crate::common::ids::CHAPTER_LANGUAGE_ID => {
                                 let d = sub.read_data(cs)?;
                                 lang = String::from_utf8_lossy(&d).to_string();
                             }
@@ -1211,7 +1211,7 @@ fn run_cuesheet_mode(args: ExtractArgs) -> Result<()> {
     // Scanner le fichier pour collecter chapitres (EditionEntry) et tags globaux.
     // Comme le vrai (cuesheets.cpp:92) : si aucun chapitre, aucun fichier n'est produit.
     let mut chapters: Vec<(u64, u64, String)> = Vec::new(); // (uid, time_start ns, nom)
-    let mut global_tags: Vec<(String, String)> = Vec::new();
+    let global_tags: Vec<(String, String)> = Vec::new();
 
     fn collect_editions<R: std::io::Read>(ebml: &mut EbmlReader<R>, chapters: &mut Vec<(u64, u64, String)>) -> Result<()> {
         loop {
@@ -1298,7 +1298,7 @@ fn run_cuesheet_mode(args: ExtractArgs) -> Result<()> {
     writeln!(out_file, "FILE \"{}\" WAVE", src_name)?;
 
     // Un TRACK par chapitre (cuesheets.cpp:140)
-    for (i, (_uid, tstart, _name)) in chapters.iter().enumerate() {
+    for (i, (_uid, _tstart, _name)) in chapters.iter().enumerate() {
         writeln!(out_file, "  TRACK {:02} AUDIO", i + 1)?;
         // INDEX 00/01 : le vrai ne liste que les index dont le nom de chapitre correspond à un sidx (get_chapter_index).
         // Sans ChapterDisplay, la liste d'index reste vide comme dans le vrai.
@@ -1349,7 +1349,6 @@ fn run_attachments_mode(args: ExtractArgs) -> Result<()> {
                 let file_data = ebml.read_data(size)?;
                 let mut file_reader = EbmlReader::new(std::io::Cursor::new(file_data));
 
-                let mut file_name = String::from("attachment.bin");
                 let mut file_content: Vec<u8> = Vec::new();
 
                 loop {
@@ -1357,8 +1356,7 @@ fn run_attachments_mode(args: ExtractArgs) -> Result<()> {
                     let (inner_size, _) = match file_reader.read_element_size() { Ok(s) => s, Err(_) => break };
 
                     if inner_id == crate::common::ids::FILE_NAME_ID {
-                        let name_data = file_reader.read_data(inner_size)?;
-                        file_name = String::from_utf8_lossy(&name_data).to_string();
+                        let _name_data = file_reader.read_data(inner_size)?;
                     } else if inner_id == crate::common::ids::FILE_DATA_ID {
                         file_content = file_reader.read_data(inner_size)?;
                     } else {
@@ -1572,7 +1570,6 @@ fn run_cues_mode(args: ExtractArgs) -> Result<()> {
     //   - "The file does not contain track ID {tid}." si le TID n'existe pas
     //   - "There are no cues for track ID {tid}." si aucune cue pour ce TID
     //   - "The cues for track {tid} are written to '{fichier}'." si succès
-    let mut total_written = 0u64;
     for (tid, out_path) in &wanted {
         let track_number = match tid_to_number.get(tid) {
             Some(v) => *v,
@@ -1609,7 +1606,6 @@ fn run_cues_mode(args: ExtractArgs) -> Result<()> {
             let head_size = read_cluster_head_size(&args.file, *cluster_pos + segment_data_start_pos).unwrap_or(0);
             writeln!(out_file, "timestamp={:02}:{:02}:{:02}.{ns:09} duration=- cluster_position={} relative_position={}",
                 secs / 3600, (secs / 60) % 60, secs % 60, cluster_pos + segment_data_start_pos, rel_pos + head_size)?;
-            total_written += 1;
         }
     }
 

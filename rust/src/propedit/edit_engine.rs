@@ -385,7 +385,7 @@ fn serialize_element(elem: &Element) -> Vec<u8> {
 /// Table des IDs qui sont des maîtres (ont des enfants).
 fn is_master_element(id: u64) -> bool {
     matches!(id,
-        EBML_HEADER_ID | MATROSKA_ID | SEGMENT_ID | INFO_ID | TRACKS_ID | TAGS_ID |
+        EBML_HEADER_ID | SEGMENT_ID | INFO_ID | TRACKS_ID | TAGS_ID |
         TAG_ID | TARGETS_ID | SIMPLETAG_ID | ATTACHMENTS_ID | ATTACHED_FILE_ID |
         CHAPTERS_ID | EDITION_ENTRY_ID | CHAPTER_ATOM_ID | CHAPTER_DISPLAY_ID |
         CUES_ID | CUE_POINT_ID | CUE_TRACK_POSITIONS_ID | CLUSTER_ID | BLOCKGROUP_ID |

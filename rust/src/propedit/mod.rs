@@ -116,7 +116,7 @@ pub fn property_table() -> Vec<Property> {
     table.push(p!("codec-delay", CODEC_DELAY_ID, EbmlType::UInt));
 
     // --- Vidéo (sub-master TrackVideo) ---
-    let mut add_video = |table: &mut Vec<Property>, name: &'static str, id: u64, t: EbmlType| {
+    let add_video = |table: &mut Vec<Property>, name: &'static str, id: u64, t: EbmlType| {
         table.push(Property { name, id, ptype: t, sub_master_id: Some(VIDEO_ID), sub_sub_master_id: None, sub_sub_sub_master_id: None, bit_length: None, unique: false });
     };
     add_video(&mut table, "alpha-mode", VIDEO_ALPHA_MODE_ID, EbmlType::Bool);
@@ -135,7 +135,7 @@ pub fn property_table() -> Vec<Property> {
     add_video(&mut table, "stereo-mode", VIDEO_STEREO_MODE_ID, EbmlType::UInt);
 
     // --- Vidéo couleur (sub-sub-master VideoColour) ---
-    let mut add_colour = |table: &mut Vec<Property>, name: &'static str, id: u64, t: EbmlType| {
+    let add_colour = |table: &mut Vec<Property>, name: &'static str, id: u64, t: EbmlType| {
         table.push(Property { name, id, ptype: t, sub_master_id: Some(VIDEO_ID), sub_sub_master_id: Some(VIDEO_COLOUR_ID), sub_sub_sub_master_id: None, bit_length: None, unique: false });
     };
     add_colour(&mut table, "color-matrix-coefficients", VIDEO_COLOUR_MATRIX_ID, EbmlType::UInt);
@@ -153,7 +153,7 @@ pub fn property_table() -> Vec<Property> {
     add_colour(&mut table, "max-frame-light", VIDEO_COLOUR_MAX_FALL_ID, EbmlType::UInt);
 
     // --- Vidéo chromaticité (sub-sub-sub-master VideoColourMasterMeta) ---
-    let mut add_chroma = |table: &mut Vec<Property>, name: &'static str, id: u64, t: EbmlType| {
+    let add_chroma = |table: &mut Vec<Property>, name: &'static str, id: u64, t: EbmlType| {
         table.push(Property { name, id, ptype: t, sub_master_id: Some(VIDEO_ID), sub_sub_master_id: Some(VIDEO_COLOUR_ID), sub_sub_sub_master_id: Some(VIDEO_COLOUR_MASTER_META_ID), bit_length: None, unique: false });
     };
     add_chroma(&mut table, "chromaticity-coordinates-red-x", VIDEO_R_CHROMA_X_ID, EbmlType::Float);
@@ -168,7 +168,7 @@ pub fn property_table() -> Vec<Property> {
     add_chroma(&mut table, "min-luminance", VIDEO_LUMINANCE_MIN_ID, EbmlType::Float);
 
     // --- Vidéo projection (sub-sub-master VideoProjection) ---
-    let mut add_projection = |table: &mut Vec<Property>, name: &'static str, id: u64, t: EbmlType, bit_length: Option<u32>| {
+    let add_projection = |table: &mut Vec<Property>, name: &'static str, id: u64, t: EbmlType, bit_length: Option<u32>| {
         table.push(Property { name, id, ptype: t, sub_master_id: Some(VIDEO_ID), sub_sub_master_id: Some(VIDEO_PROJECTION_ID), sub_sub_sub_master_id: None, bit_length, unique: false });
     };
     add_projection(&mut table, "projection-type", VIDEO_PROJECTION_TYPE_ID, EbmlType::UInt, None);
@@ -178,7 +178,7 @@ pub fn property_table() -> Vec<Property> {
     add_projection(&mut table, "projection-pose-roll", VIDEO_PROJECTION_POSE_ROLL_ID, EbmlType::Float, None);
 
     // --- Audio (sub-master TrackAudio) ---
-    let mut add_audio = |table: &mut Vec<Property>, name: &'static str, id: u64, t: EbmlType| {
+    let add_audio = |table: &mut Vec<Property>, name: &'static str, id: u64, t: EbmlType| {
         table.push(Property { name, id, ptype: t, sub_master_id: Some(AUDIO_ID), sub_sub_master_id: None, sub_sub_sub_master_id: None, bit_length: None, unique: false });
     };
     add_audio(&mut table, "sampling-frequency", AUDIO_SAMPLING_FREQ_ID, EbmlType::Float);
@@ -432,7 +432,6 @@ pub fn run(args: PropeditArgs) -> Result<()> {
     
     // Valider les NOMS de propriétés : si pas de statut affiché, erreur seule ; sinon erreur après statut
     let prop_table = property_table();
-    let sem_table = semantic_table();
     for spec in &args.deletes {
         if let Err(e) = validate_change_spec_name(spec, ChangeType::Delete, &prop_table) {
             println!("Error: {}", e);
@@ -902,7 +901,7 @@ fn validate_value(prop: &Property, value: &str) -> Result<()> {
             if value.len() % 2 != 0 {
                 return Err(anyhow::anyhow!("binary spec"));
             }
-            for (i, c) in value.chars().enumerate() {
+            for (_i, c) in value.chars().enumerate() {
                 if !c.is_ascii_hexdigit() {
                     return Err(anyhow::anyhow!("binary spec"));
                 }

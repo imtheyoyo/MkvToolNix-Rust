@@ -292,7 +292,6 @@ fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inpu
 
 
 
-use crate::common::ids::{CODECID_ID, LANGUAGE_ID, NAME_ID, TRACKNUMBER_ID, TRACKTYPE_ID};
 
 /// Compte le nombre d'entrées de tags dans un fichier Matroska.
 /// Structure : Tags (0x1254C367) > Tag (0x7373) > {Targets (0x63C0), SimpleTag (0x67A8)*}
@@ -498,14 +497,10 @@ fn run_split(args: &MergeArgs) -> Result<()> {
 
     // Étape 1 : analyse des entrées via common::matroska.
     let mut all_tracks = Vec::new();
-    let mut timecode_scale = 1_000_000u64; // Valeur par défaut : 1 ms
     let mut default_duration = 0i64; // Durée par défaut d'une frame (ms), pour le split par durée
     let mut video_track_number: Option<u64> = None; // TrackNumber de la première piste vidéo
     for input in &args.inputs {
-        let (info, tracks) = crate::common::matroska::read_tracks(input)?;
-        if info.timecode_scale > 0 {
-            timecode_scale = info.timecode_scale;
-        }
+        let (_info, tracks) = crate::common::matroska::read_tracks(input)?;
         // Utiliser le default_duration de la première piste vidéo trouvée.
         for t in &tracks {
             if t.track_type == 1 { // video
@@ -568,7 +563,7 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     let create_split_file = |base_path: &std::path::Path, file_num: u64| -> Result<MkvWriter<BufWriter<std::fs::File>>> {
         // Détecter si le nom de base contient un template %d / %0Nd.
         let base_str = base_path.to_string_lossy().to_string();
-        let (new_name, new_path) = if base_str.contains("%") {
+        let (_new_name, new_path) = if base_str.contains("%") {
             // Remplacer le motif %...d par le numéro de fichier formaté.
             // Supporte %d, %02d, %03d, etc. (zéros de padding optionnels).
             let replaced = replace_printf_template(&base_str, file_num);
