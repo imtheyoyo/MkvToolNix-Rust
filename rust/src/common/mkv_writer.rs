@@ -73,7 +73,7 @@ impl<W: Write + Seek> MkvWriter<W> {
         };
         write_element(&mut body, DURATION_ID, &encode_float_be(duration_units))?;
 
-        write_element(&mut self.w, INFO_ID, &body)?;
+        write_element_with_len(&mut self.w, INFO_ID, &body, Some(8))?;
         Ok(())
     }
 
@@ -84,14 +84,14 @@ impl<W: Write + Seek> MkvWriter<W> {
             let entry = build_track_entry(t)?;
             write_element(&mut body, TRACKENTRY_ID, &entry)?;
         }
-        write_element(&mut self.w, TRACKS_ID, &body)?;
+        write_element_with_len(&mut self.w, TRACKS_ID, &body, Some(8))?;
         Ok(())
     }
 
 
     /// Écrit un cluster entier (contenu tel quel depuis le fichier source).
     pub fn write_cluster_raw(&mut self, cluster_content: &[u8]) -> Result<()> {
-        write_element(&mut self.w, CLUSTER_ID, cluster_content)?;
+        write_element_with_len(&mut self.w, CLUSTER_ID, cluster_content, Some(8))?;
         Ok(())
     }
 
@@ -161,13 +161,23 @@ fn build_track_entry(t: &TrackInfo) -> Result<Vec<u8>> {
 }
 
 /// Écrit un élément complet (ID + taille + contenu).
-fn write_element<W: Write>(w: &mut W, id: u64, data: &[u8]) -> Result<()> {
+/// `size_len` : si Some(n), force la taille VINT sur n octets (convention oracle
+/// pour les enfants directs du Segment : 8 octets). Sinon, longueur RFC 8794 minimale.
+fn write_element_with_len<W: Write>(w: &mut W, id: u64, data: &[u8], size_len: Option<usize>) -> Result<()> {
     let id_bytes = encode_element_id(id);
-    let size_bytes = encode_vint_size(data.len() as u64);
+    let size_bytes = match size_len {
+        Some(8) => encode_vint_size_8(data.len() as u64),
+        _ => encode_vint_size(data.len() as u64),
+    };
     w.write_all(&id_bytes)?;
     w.write_all(&size_bytes)?;
     w.write_all(data)?;
     Ok(())
+}
+
+/// Écrit un élément complet (ID + taille RFC 8794 minimale + contenu).
+fn write_element<W: Write>(w: &mut W, id: u64, data: &[u8]) -> Result<()> {
+    write_element_with_len(w, id, data, None)
 }
 
 /// Encode un entier non signé en big-endian, longueur minimale (1 à 8 octets).
