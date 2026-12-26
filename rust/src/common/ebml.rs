@@ -18,15 +18,6 @@ use std::io::{Read, Seek};
 
 /// Un élément EBML brut lu depuis le flux.
 #[derive(Debug, Clone)]
-pub struct RawElement {
-    pub id: u64,
-    /// Contenu de l'élément (pour un élément maîtresse, les sous-éléments bruts).
-    pub data: Vec<u8>,
-    /// Taille de la valeur.
-    pub data_size: u64,
-    /// Taille inconnue (tous les bits de données à 1).
-    pub size_unknown: bool,
-}
 
 /// Lecteur d'éléments EBML depuis n'importe quel `Read`.
 pub struct EbmlReader<R: Read> {

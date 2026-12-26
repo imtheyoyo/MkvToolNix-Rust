@@ -83,26 +83,6 @@ impl<W: Write + Seek> MkvWriter<W> {
         Ok(())
     }
 
-    /// Écrit un Cluster complet (Timecode + données de frames brutes).
-    ///
-    /// `timecode` = timestamp relatif du cluster (en unités de TimecodeScale).
-    /// `block_data` = charge utile du cluster (SimpleBlock/BlockGroup sérialisés).
-    pub fn write_cluster(&mut self, timecode: i64, block_data: &[u8]) -> Result<()> {
-        // Timestamp (ID 0xE7) : entier signé 1-8 octets big-endian (timestamp absolu).
-        let tc_data = encode_signed_be(timecode);
-        let mut tc_element = Vec::with_capacity(tc_data.len() + 2);
-        tc_element.extend_from_slice(&encode_element_id(TIMECODE_ID));
-        tc_element.extend_from_slice(&encode_vint_size(tc_data.len() as u64));
-        tc_element.extend_from_slice(&tc_data);
-
-        // Cluster (ID 0x1F43B675) : master englobant Timecode + frames.
-        let mut cluster_body = Vec::with_capacity(tc_element.len() + block_data.len());
-        cluster_body.extend_from_slice(&tc_element);
-        cluster_body.extend_from_slice(block_data);
-
-        write_element(&mut self.w, CLUSTER_ID, &cluster_body)?;
-        Ok(())
-    }
 
     /// Écrit un cluster entier (contenu tel quel depuis le fichier source).
     pub fn write_cluster_raw(&mut self, cluster_content: &[u8]) -> Result<()> {
@@ -198,25 +178,4 @@ fn encode_uint_be(value: u64) -> Vec<u8> {
 /// Encode un float 64 bits en big-endian (8 octets).
 fn encode_float_be(value: f64) -> Vec<u8> {
     value.to_be_bytes().to_vec()
-}
-
-/// Encode un entier signé en big-endian, longueur minimale (1 à 8 octets).
-/// Pour un entier signé, on garde au moins 1 octet ; on tronque les octets de
-/// poids fort redondants (soit 0x00, soit 0xFF pour un négatif).
-fn encode_signed_be(value: i64) -> Vec<u8> {
-    let full = value.to_be_bytes();
-    let mut start = 0;
-    // Tronquer les octets de poids fort inutiles : un octet est inutile s'il vaut
-    // 0x00 (valeur positive) ou 0xFF (négatif) ET que l'octet suivant a le même signe.
-    while start < 7 {
-        let cur = full[start];
-        let next = full[start + 1];
-        // Inutile si cur est 0x00/0xFF et que next a le même signe (bit 7).
-        if (cur == 0x00 || cur == 0xFF) && ((next & 0x80) == (cur & 0x80)) {
-            start += 1;
-        } else {
-            break;
-        }
-    }
-    full[start..].to_vec()
 }

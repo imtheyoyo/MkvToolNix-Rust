@@ -7,12 +7,12 @@
 //! éléments maîtres modifiés sont réécrits en place à la fin du fichier
 //! (comme le fait kax_analyzer), avec mise à jour de la taille du Segment.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::Parser;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::common::ebml::{EbmlReader, decode_vint_data, encode_element_id, encode_vint_size};
+use crate::common::ebml::EbmlReader;
 use crate::common::ids::*;
 
 // ============================================================================
@@ -34,24 +34,11 @@ pub struct Element {
 }
 
 impl Element {
-    fn master(id: u64, file_pos: u64) -> Self {
-        Self { id, data: None, children: Vec::new(), file_pos, head_size: 0 }
-    }
     fn simple(id: u64, data: Vec<u8>) -> Self {
         Self { id, data: Some(data), children: Vec::new(), file_pos: 0, head_size: 0 }
     }
 }
 
-/// Lit récursivement un élément maître et tous ses descendants.
-fn parse_element<R: std::io::Read>(reader: &mut EbmlReader<R>, limit: u64) -> Result<Element> {
-    let id = reader.read_element_id()?;
-    let (size, _unknown) = reader.read_element_size()?;
-    if size > limit {
-        bail!("élément trop grand");
-    }
-    let data = reader.read_data(size)?;
-    Ok(Element { id, data: Some(data), children: Vec::new(), file_pos: 0, head_size: 0 })
-}
 
 // ============================================================================
 // Table des propriétés (port de property_element.cpp)

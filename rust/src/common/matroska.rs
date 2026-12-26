@@ -31,13 +31,6 @@ pub struct TrackInfo {
     pub default_decodable: bool,
 }
 
-/// Un cluster Matroska brut (timestamp + charge utile).
-#[derive(Debug, Clone)]
-pub struct Cluster {
-    pub timecode: i64,
-    pub data: Vec<u8>,
-}
-
 /// Information globale (Info).
 #[derive(Debug, Clone, Default)]
 pub struct SegmentInfo {

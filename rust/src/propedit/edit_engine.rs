@@ -4,7 +4,6 @@
 //! on applique les changements (add/set/delete), puis on réécrit le fichier complet.
 
 use anyhow::{bail, Result};
-use std::collections::HashMap;
 use std::path::Path;
 
 use super::{Element, Property, EbmlType, property_table, semantic_table, actual_name};

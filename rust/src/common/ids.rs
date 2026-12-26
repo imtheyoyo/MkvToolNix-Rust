@@ -10,7 +10,6 @@ pub const MATROSKA_ID: u64 = 0x18538067;
 pub const SEGMENT_ID: u64 = 0x18538067;
 pub const TRACKENTRY_ID: u64 = 0xAE;
 pub const CLUSTER_ID: u64 = 0x1F43B675;
-pub const CHAPTERATOM_ID: u64 = 0x45A3;
 
 // --- Chapters ---
 // IDs réels d'après libmatroska / element_info.cpp (MKV v4) :
@@ -26,10 +25,6 @@ pub const CHAPTER_LANGUAGE_ID: u64 = 0x437C;
 pub const CHAPTER_UID_ID: u64 = 0x73C4;
 pub const EDITION_UID_ID: u64 = 0x45BC;
 pub const CHAPTER_TIME_START_ID: u64 = 0x91;
-pub const CHAPTER_TIME_END_ID: u64 = 0x92;
-pub const CHAPTER_HIDDEN_ID: u64 = 0x98;
-pub const CHAPTER_ENABLED_ID: u64 = 0x4598;
-pub const CHAPTER_TRANSMITTED_ID: u64 = 0x45A2;
 
 // --- Tags ---
 pub const TAGS_ID: u64 = 0x1254C367;
@@ -37,20 +32,13 @@ pub const TAG_ID: u64 = 0x7373;
 pub const TARGETS_ID: u64 = 0x63C0;
 pub const SIMPLETAG_ID: u64 = 0x67A8;
 pub const TAG_NAME_ID: u64 = 0x45A9;
-pub const TAG_LANGUAGE_ID: u64 = 0x47A5;
-pub const TAG_DEFAULT_LANGUAGE_ID: u64 = 0x22B59C;
 pub const TAG_STRING_ID: u64 = 0x4487;
-pub const TAG_BINARY_ID: u64 = 0x4485;
-pub const TAG_TAGS_ID: u64 = 0x44A4; // Nested tags? No, that's not right.
 
 // --- Attachments ---
 pub const ATTACHMENTS_ID: u64 = 0x1941A469;
 pub const ATTACHED_FILE_ID: u64 = 0x61A7;
-pub const FILE_DESCRIPTION_ID: u64 = 0x467E;
 pub const FILE_NAME_ID: u64 = 0x466E;
-pub const FILE_MIME_TYPE_ID: u64 = 0x4660;
 pub const FILE_DATA_ID: u64 = 0x465C;
-pub const FILE_DATA_URL_ID: u64 = 0x465AE;
 
 // --- Cues ---
 pub const CUES_ID: u64 = 0x1C53BB6B;
@@ -59,10 +47,6 @@ pub const CUE_TIME_ID: u64 = 0xB3;
 pub const CUE_TRACK_POSITIONS_ID: u64 = 0xB7;
 pub const CUE_TRACK_ID: u64 = 0xF7;
 pub const CUE_CLUSTER_POSITION_ID: u64 = 0xF1;
-pub const CUE_BLOCK_NUMBER_ID: u64 = 0x5378;
-pub const CUE_CODEC_STATE_ID: u64 = 0xEA;
-pub const CUE_DURATION_ID: u64 = 0xB2;
-pub const CUE_RELATIVE_POSITIONS_ID: u64 = 0x53B5;
 /// ID CueRelativePosition (alias) : 0x53B5.
 pub const CUE_RELATIVE_POSITION_ID: u64 = 0xF0;
 /// ID Timestamp (Timecode du Cluster) : 0xE7.
@@ -97,7 +81,6 @@ pub const TRACK_ENTRY_ID: u64 = 0xAE;
 pub const TRACKTYPE_ID: u64 = 0x83;
 pub const CODECID_ID: u64 = 0x86;
 pub const CODECPRIVATE_ID: u64 = 0x63A2;
-pub const CODECSETTINGS_ID: u64 = 0x6386;
 pub const NAME_ID: u64 = 0x536E;
 pub const LANGUAGE_ID: u64 = 0x22B59C;
 pub const LANGUAGE_IETF_ID: u64 = 0x22B59D;
@@ -113,7 +96,6 @@ pub const FLAG_VISUAL_IMPAIRED_ID: u64 = 0x55AC;
 pub const FLAG_TEXT_DESCRIPTIONS_ID: u64 = 0x55AD;
 pub const FLAG_ORIGINAL_ID: u64 = 0x55AE;
 pub const FLAG_COMMENTARY_ID: u64 = 0x55AF;
-pub const FLAG_LACING_ID: u64 = 0x9C;
 pub const CODEC_NAME_ID: u64 = 0x258688;
 pub const CODEC_DELAY_ID: u64 = 0x56AA;
 pub const TITLE_ID: u64 = 0x7BA9;
@@ -131,10 +113,7 @@ pub const NEXT_UID_ID: u64 = 0x3EB923;
 pub const VIDEO_ID: u64 = 0xE0;
 pub const PIXELWIDTH_ID: u64 = 0xB0;
 pub const PIXELHEIGHT_ID: u64 = 0xBA;
-pub const DISPLAYWIDTH_ID: u64 = 0x54B3;
-pub const DISPLAYHEIGHT_ID: u64 = 0x54BB;
 pub const DISPLAYUNIT_ID: u64 = 0x54B2;
-pub const ASPECTRATIO_TYPE_ID: u64 = 0x54B4;
 
 // --- Éléments vidéo (mkvpropedit) ---
 /// VideoColour (sous-élément de TrackVideo) : 0x55B0.
@@ -191,33 +170,14 @@ pub const EMPHASIS_ID: u64 = 0x52F1;
 /// Alias conservé (utilisé par mkv_writer/matroska).
 pub const SAMPLINGFREQ_ID: u64 = 0xB5;
 /// Alias conservé (utilisé par mkv_writer/matroska).
-pub const OUTPUTSAMPLING_ID: u64 = 0x78B5;
-/// Alias conservé (utilisé par mkv_writer/matroska).
 pub const CHANNELS_ID: u64 = 0x9F;
-/// Alias conservé (utilisé par matroska).
-pub const CHANNELPOSITIONS_ID: u64 = 0x7D7B;
 /// Alias conservé (utilisé par matroska).
 pub const BITRATE_ID: u64 = 0x9C; // hors Audio, mais utilisé
 
-// --- Chaînes de sous-titres ---
-pub const CODECSID_STRING: &str = "V_TEXT";
 
 // --- Types ---
 pub const TRACKTYPE_VIDEO: u64 = 1;
 pub const TRACKTYPE_AUDIO: u64 = 2;
-pub const TRACKTYPE_COMPLEX: u64 = 3;
-pub const TRACKTYPE_LOGO: u64 = 0x10;
 pub const TRACKTYPE_BUTTONS: u64 = 0x11;
-pub const TRACKTYPE_CONTROL: u64 = 0x12;
 pub const TRACKTYPE_TEXT: u64 = 0x20; // V_TEXT / S_TEXT / etc.
 pub const TRACKTYPE_SUBTITLES: u64 = 0x11; // Alias pour les sous-titres
-
-/// CodecIDs les plus fréquents (pendant de `common/codecid.h` allégé).
-pub fn tracktype_from_codec_id(codec_id: &str) -> u64 {
-    match codec_id {
-        "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" | "V_MPEG4/ISO/ASP" | "V_VP8" | "V_VP9" | "V_AV1" => TRACKTYPE_VIDEO,
-        "A_AAC" | "A_VORBIS" | "A_FLAC" | "A_OPUS" | "A_DTS" | "A_MP3" | "A_PCM/INT/LIT" => TRACKTYPE_AUDIO,
-        "S_TEXT/UTF8" | "S_TEXT/SSA" | "S_TEXT/ASS" | "S_TEXT/S_TEXT" => TRACKTYPE_TEXT,
-        _ => TRACKTYPE_COMPLEX,
-    }
-}

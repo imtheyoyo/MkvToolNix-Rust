@@ -3,7 +3,6 @@
 
 use anyhow::Result;
 use clap::Parser;
-use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -289,111 +288,11 @@ fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inpu
     Ok(())
 }
 
-/// Sépare le contenu d'un Cluster en (timestamp, frames brutes).
-/// Le contenu peut commencer par un CRC-32 (ID 0xBF) puis le Timecode (ID 0xE7),
-/// puis les SimpleBlock/BlockGroup. On cherche le Timecode (0xE7) en sautant les éléments non-Timecode.
-fn split_cluster(data: &[u8]) -> Result<(i64, &[u8])> {
-    let mut i = 0;
-    if i >= data.len() { return Ok((0, &[])); }
 
-    // Chercher le Timecode (ID 0xE7) en sautant les éléments précédents (CRC-32, etc.).
-    // On parcourt les éléments jusqu'à trouver l'ID 0xE7.
-    let mut timecode_val: i64 = 0;
-    let mut timecode_found = false;
-    while i < data.len() {
-        let b = data[i];
-        if b == 0 { break; }
-        let zeros = b.leading_zeros();
-        let id_len = (zeros + 1) as usize;
-        if i + id_len > data.len() { break; }
-        // Décoder l'ID.
-        let mut id = 0u64;
-        for j in 0..id_len {
-            id = (id << 8) | data[i + j] as u64;
-        }
-        i += id_len;
-        if i >= data.len() { break; }
-        // Taille VINT.
-        let tb = data[i];
-        let tzeros = tb.leading_zeros();
-        let tlen = (tzeros + 1) as usize;
-        i += tlen;
-        if i > data.len() { break; }
-        // Décoder la taille.
-        let mut size = 0u64;
-        for j in 0..tlen {
-            size = (size << 8) | data[i - tlen + j] as u64;
-        }
-        let data_bits = (tlen as u32 * 8 - 1);
-        let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
-        size &= mask;
 
-        if id == 0xE7 && !timecode_found {
-            // C'est le Timecode : lire la valeur signée.
-            timecode_val = 0;
-            let mut bytes_read = 0;
-            while i < data.len() && bytes_read < tlen {
-                timecode_val = (timecode_val << 8) | (data[i] as i64);
-                i += 1;
-                bytes_read += 1;
-            }
-            timecode_found = true;
-            // Le reste à partir de i = frames.
-            return Ok((timecode_val, &data[i..]));
-        }
-        // Autre élément : passer les données.
-        i += size as usize;
-    }
 
-    // Si aucun Timecode trouvé, retourner (0, data).
-    Ok((0, data))
-}
 
-fn build_track_entry(t: &crate::common::matroska::TrackInfo) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    // TrackNumber (0xD7) : uint.
-    write_element(&mut buf, TRACKNUMBER_ID, &encode_uint(t.number, 1))?;
-    // TrackUID (0x73C5).
-    write_element(&mut buf, TRACKUID_ID, &encode_uint(t.uid, 1))?;
-    // TrackType (0x83).
-    write_element(&mut buf, TRACKTYPE_ID, &encode_uint(t.track_type, 1))?;
-    // CodecID (0x86) : UTF-8.
-    write_element(&mut buf, CODECID_ID, t.codec_id.as_bytes())?;
-    // Name (0x536E).
-    if !t.name.is_empty() {
-        write_element(&mut buf, NAME_ID, t.name.as_bytes())?;
-    }
-    // Language (0x22B59C).
-    if !t.language.is_empty() {
-        write_element(&mut buf, LANGUAGE_ID, t.language.as_bytes())?;
-    }
-    Ok(buf)
-}
-
-fn write_element<W: Write>(w: &mut W, id: u64, data: &[u8]) -> Result<()> {
-    use crate::common::ebml::{encode_element_id, encode_vint_size};
-    let id_bytes = encode_element_id(id);
-    let size_bytes = encode_vint_size(data.len() as u64);
-    w.write_all(&id_bytes)?;
-    w.write_all(&size_bytes)?;
-    w.write_all(data)?;
-    Ok(())
-}
-
-fn encode_uint(value: u64, _min_bytes: u8) -> Vec<u8> {
-    // Encodage VINT simple : 1 octet si < 128, sinon 2, etc.
-    if value < 0x80 {
-        vec![value as u8]
-    } else if value < 0x4000 {
-        vec![(value >> 8) as u8, (value & 0xFF) as u8]
-    } else {
-        vec![(value >> 16) as u8, (value >> 8) as u8, (value & 0xFF) as u8]
-    }
-}
-
-use crate::common::ids::{
-    CODECID_ID, LANGUAGE_ID, NAME_ID, TRACKNUMBER_ID, TRACKTYPE_ID, TRACKUID_ID,
-};
+use crate::common::ids::{CODECID_ID, LANGUAGE_ID, NAME_ID, TRACKNUMBER_ID, TRACKTYPE_ID};
 
 /// Compte le nombre d'entrées de tags dans un fichier Matroska.
 /// Structure : Tags (0x1254C367) > Tag (0x7373) > {Targets (0x63C0), SimpleTag (0x67A8)*}
@@ -581,7 +480,7 @@ fn identify_files(inputs: &[PathBuf], json: bool) -> Result<()> {
 /// Reproduit le comportement de mkvmerge : noms de fichiers avec suffixe -001, -002, etc.
 fn run_split(args: &MergeArgs) -> Result<()> {
     use crate::common::mkv_writer::MkvWriter;
-    use std::io::{BufWriter, Write};
+    use std::io::BufWriter;
 
     // Analyser les arguments --split pour déterminer la stratégie de découpage.
     let split_points = parse_split_args(&args.split)?;
@@ -973,79 +872,7 @@ fn replace_printf_template(template: &str, file_num: u64) -> String {
     result
 }
 
-/// Compte le nombre de frames vidéo AVC dans un flux AVCC (length-prefixed).
-/// Dans un SimpleBlock Matroska, les données vidéo AVC sont en format length-prefix :
-/// chaque NAL unit est précédé d'un champ de longueur (généralement 4 octets big-endian).
-/// On compte les NAL units de type 1 (non-IDR slice) et 5 (IDR) : une frame par NAL de slice.
-fn count_avc_frames(data: &[u8]) -> u64 {
-    // Format AVCC length-prefix : séquence de [longueur NAL (4 octets BE)][données NAL].
-    // Le type de NAL = premier octet des données, bits 1-5 (masque 0x1F).
-    let mut count = 0u64;
-    let mut i = 0;
-    const LENGTH_SIZE: usize = 4;
-    while i + LENGTH_SIZE < data.len() {
-        // Lire la longueur du NAL (4 octets big-endian).
-        let mut nal_length = 0u32;
-        for j in 0..LENGTH_SIZE {
-            nal_length = (nal_length << 8) | data[i + j] as u32;
-        }
-        i += LENGTH_SIZE;
-        if i >= data.len() { break; }
-        // Le premier octet du NAL contient le type.
-        let nal_type = data[i] & 0x1F;
-        if nal_type == 1 || nal_type == 5 {
-            count += 1;
-        }
-        // Passer les données du NAL.
-        if nal_length == 0 { break; }
-        i += nal_length as usize;
-    }
-    count
-}
 
-/// Compte le nombre de SimpleBlocks (ID 0xA3) dans la charge utile d'un cluster.
-/// Un SimpleBlock = ID VINT (0xA3) + taille VINT + données.
-/// Gère aussi les éléments CRC-32 (0xBF) et autres éléments en tête de cluster.
-fn count_simpleblocks(cluster_data: &[u8]) -> u64 {
-    let mut count = 0u64;
-    let mut i = 0;
-    while i < cluster_data.len() {
-        // Lire l'ID (VINT).
-        let b = cluster_data[i];
-        if b == 0 { break; }
-        let zeros = b.leading_zeros();
-        let id_len = (zeros + 1) as usize;
-        if i + id_len > cluster_data.len() { break; }
-        // Décoder l'ID (valeur brute, marqueur inclus).
-        let mut id = 0u64;
-        for j in 0..id_len {
-            id = (id << 8) | cluster_data[i + j] as u64;
-        }
-        // L'ID 0xA3 (SimpleBlock) tient sur 1 octet : 0xA3 = 0b10100011, marqueur au bit 7.
-        if id == 0xA3 {
-            count += 1;
-        }
-        // Passer l'ID.
-        i += id_len;
-        // Taille VINT.
-        if i >= cluster_data.len() { break; }
-        let tb = cluster_data[i];
-        let tzeros = tb.leading_zeros();
-        let tlen = (tzeros + 1) as usize;
-        i += tlen;
-        // Décoder la taille (VINT_DATA : bits après le marqueur).
-        let mut size = 0u64;
-        for j in 0..tlen {
-            size = (size << 8) | cluster_data[i - tlen + j] as u64;
-        }
-        let data_bits = (tlen as u32 * 8 - 1);
-        let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
-        size &= mask;
-        // Passer les données.
-        i += size as usize;
-    }
-    count
-}
 
 /// Représente un point de découpage pour --split.
 enum SplitPoint {

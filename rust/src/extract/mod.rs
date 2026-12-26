@@ -1050,24 +1050,6 @@ fn run_chapters_mode(args: ExtractArgs) -> Result<()> {
     Ok(())
 }
 
-/// Writer qui écrit à la fois dans un fichier et sur stdout (pour reproduire l'oracle).
-struct TeeWriter<'a> {
-    file: &'a mut std::fs::File,
-    stdout: std::io::Stdout,
-}
-
-impl<'a> std::io::Write for TeeWriter<'a> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.file.write_all(buf)?;
-        self.stdout.write_all(buf)?;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()?;
-        self.stdout.flush()
-    }
-}
-
 fn run_tags_mode(args: ExtractArgs) -> Result<()> {
     use crate::common::ebml::EbmlReader;
     use std::io::{BufReader, Write};
