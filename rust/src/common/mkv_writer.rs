@@ -3,7 +3,7 @@
 //! Produit un fichier MKV valide : Header EBML + Segment (Info + Tracks + Clusters).
 //! La structure suit exactement celle observée dans les fichiers mkvmerge 104.0.
 
-use crate::common::ebml::{encode_element_id, encode_vint_size};
+use crate::common::ebml::{encode_element_id, encode_vint_size, encode_vint_size_8};
 use crate::common::ids::*;
 use crate::common::matroska::TrackInfo;
 use anyhow::Result;
@@ -35,7 +35,12 @@ impl<W: Write + Seek> MkvWriter<W> {
         write_element(&mut body, 0x4285, &[2])?; // DocTypeReadVersion = 2
 
         // Élément racine EBML header (0x1A45DFA3) contenant le body.
-        write_element(&mut self.w, EBML_HEADER_ID, &body)?;
+        // Convention oracle : queue de 8 octets pour la taille (voir encode_vint_size_8).
+        let id_bytes = encode_element_id(EBML_HEADER_ID);
+        let size_bytes = encode_vint_size_8(body.len() as u64);
+        self.w.write_all(&id_bytes)?;
+        self.w.write_all(&size_bytes)?;
+        self.w.write_all(&body)?;
         Ok(())
     }
 

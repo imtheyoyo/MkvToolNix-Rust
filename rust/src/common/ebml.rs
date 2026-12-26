@@ -172,6 +172,23 @@ pub fn encode_vint_rfc8794(value: u64) -> Vec<u8> {
     out
 }
 
+/// Encodage d'une taille sur exactement 8 octets (convention libebml pour les
+/// éléments maîtres : marqueur au bit 56, valeur sur les 56 bits restants).
+/// Les fichiers mkvmerge réels utilisent cette queue de 8 octets pour les
+/// enfants directs du Segment (Header EBML, Segment, Info, Tracks, Cues…).
+pub fn encode_vint_size_8(value: u64) -> Vec<u8> {
+    let mut out = [0u8; 8];
+    out[0] = 0x01; // marqueur au bit 56 (poids fort de l'octet de tête)
+    out[1] = (value >> 48) as u8;
+    out[2] = (value >> 40) as u8;
+    out[3] = (value >> 32) as u8;
+    out[4] = (value >> 24) as u8;
+    out[5] = (value >> 16) as u8;
+    out[6] = (value >> 8) as u8;
+    out[7] = (value & 0xFF) as u8;
+    out.to_vec()
+}
+
 /// Encodage d'un ID d'élément : la convention Matroska/EBML stocke l'ID
 /// conventionnel (ex. 0x1A45DFA3, 0xAE) en big-endian brut, octets minimal.
 /// Le « marqueur » VINT est naturally le premier bit 1 du premier octet ;
