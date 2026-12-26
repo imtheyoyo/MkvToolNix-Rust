@@ -284,6 +284,10 @@ fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inpu
         })?;
     }
 
+    // Étape 5 : écrire les éléments de fin (Cues, SeekHeader, Tags fantômes).
+    // Pour l'instant, on ne génère pas de Cues (à implémenter plus tard).
+    // On écrit juste le SeekHeader avec les positions des éléments principaux.
+    writer.write_seek_header()?;
     writer.finish()?;
     Ok(())
 }
@@ -586,6 +590,7 @@ fn run_split(args: &MergeArgs) -> Result<()> {
         writer.begin_segment()?;
         writer.write_info(1_000_000, 0, "mkvtoolnix-rs")?;
         writer.write_tracks(&selected)?;
+        writer.write_seek_header()?;
         Ok(writer)
     };
 

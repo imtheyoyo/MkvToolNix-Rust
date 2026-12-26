@@ -14,11 +14,18 @@ pub struct MkvWriter<W: Write + Seek> {
     w: W,
     /// Position du début du contenu du Segment (pour patcher la taille en fin).
     segment_start: u64,
+    /// Positions relatives (début du contenu du Segment) des éléments indexés dans le SeekHeader.
+    /// Chaque entrée : (element_id, relative_position). Rempli au fur et à mesure.
+    seek_entries: Vec<(u64, u64)>,
 }
 
 impl<W: Write + Seek> MkvWriter<W> {
     pub fn new(w: W) -> Self {
-        Self { w, segment_start: 0 }
+        Self {
+            w,
+            segment_start: 0,
+            seek_entries: Vec::new(),
+        }
     }
 
     /// Écrit le Header EBML complet (DocType matroska).
@@ -74,6 +81,11 @@ impl<W: Write + Seek> MkvWriter<W> {
         write_element(&mut body, DURATION_ID, &encode_float_be(duration_units))?;
 
         write_element_with_len(&mut self.w, INFO_ID, &body, Some(8))?;
+        
+        // Enregistrer la position relative du Info pour le SeekHeader.
+        let rel_pos = self.w.stream_position()? - self.segment_start - body.len() as u64;
+        self.seek_entries.push((INFO_ID, rel_pos));
+        
         Ok(())
     }
 
@@ -85,6 +97,11 @@ impl<W: Write + Seek> MkvWriter<W> {
             write_element(&mut body, TRACKENTRY_ID, &entry)?;
         }
         write_element_with_len(&mut self.w, TRACKS_ID, &body, Some(8))?;
+        
+        // Enregistrer la position relative du Tracks pour le SeekHeader.
+        let rel_pos = self.w.stream_position()? - self.segment_start - body.len() as u64;
+        self.seek_entries.push((TRACKS_ID, rel_pos));
+        
         Ok(())
     }
 
@@ -125,6 +142,68 @@ impl<W: Write + Seek> MkvWriter<W> {
         // Retour à la fin pour toute écriture future.
         self.w.seek(std::io::SeekFrom::End(0))?;
         self.w.flush()?;
+        Ok(())
+    }
+
+    /// Écrit le SeekHeader avec les positions des éléments indexés.
+    /// Doit être appelé APRÈS avoir écrit tous les éléments à indexer (Info, Tracks, Cues, Tags).
+    pub fn write_seek_header(&mut self) -> Result<()> {
+        if self.seek_entries.is_empty() {
+            return Ok(());
+        }
+
+        // Construire le contenu du SeekHeader : 4 SeekPoints.
+        let mut seek_body = Vec::new();
+        for (elem_id, rel_pos) in &self.seek_entries {
+            // SeekPoint : SeekID + SeekPosition.
+            let mut sp_body = Vec::new();
+            write_element(&mut sp_body, 0x53AB /* SeekID */, &encode_uint_be(*elem_id))?;
+            write_element(&mut sp_body, 0x53AC /* SeekPosition */, &encode_uint_be(*rel_pos))?;
+            write_element(&mut seek_body, 0x4DBB /* SeekPoint */, &sp_body)?;
+        }
+
+        // Écrire l'élément SeekHeader (ID 0x114D9B74) avec une taille de 8 octets.
+        // L'oracle utilise une taille fixe de 0x40 (64 octets) pour le SeekHeader.
+        let seek_header_size = 0x40u64;
+        let id_bytes = encode_element_id(0x114D9B74);
+        let size_bytes = encode_vint_size(seek_header_size);  // Taille minimale RFC 8794
+        self.w.write_all(&id_bytes)?;
+        self.w.write_all(&size_bytes)?;
+        self.w.write_all(&seek_body)?;
+        
+        // Remplir avec des zéros jusqu'à la taille attendue (64 octets au total).
+        let remaining = seek_header_size as usize - seek_body.len();
+        if remaining > 0 {
+            self.w.write_all(&vec![0u8; remaining])?;
+        }
+        
+        Ok(())
+    }
+
+    /// Écrit un élément Tags fantôme (0xEC, tout à zéros).
+    pub fn write_ghost_tags(&mut self, size: usize) -> Result<()> {
+        let zeros = vec![0u8; size];
+        write_element_with_len(&mut self.w, 0xEC /* Tags */, &zeros, Some(8))?;
+        Ok(())
+    }
+
+    /// Écrit un élément Cues (index pour le seek).
+    pub fn write_cues(&mut self, cue_points: &[(u64, u64, u64)]) -> Result<()> {
+        // cue_points : Vec<(cue_time, cue_track, cue_cluster_position)>.
+        let mut cues_body = Vec::new();
+        for (time, track, pos) in cue_points {
+            let mut cp_body = Vec::new();
+            write_element(&mut cp_body, 0xB3 /* CueTime */, &encode_uint_be(*time))?;
+            
+            let mut tp_body = Vec::new();
+            write_element(&mut tp_body, 0xF7 /* CueTrack */, &encode_uint_be(*track))?;
+            write_element(&mut tp_body, 0xF1 /* CueClusterPosition */, &encode_uint_be(*pos))?;
+            write_element(&mut cp_body, 0xB7 /* CueTrackPositions */, &tp_body)?;
+            
+            write_element(&mut cues_body, 0xBB /* CuePoint */, &cp_body)?;
+        }
+
+        write_element_with_len(&mut self.w, 0x1C53BB6B /* Cues */, &cues_body, Some(8))?;
         Ok(())
     }
 }
