@@ -94,7 +94,7 @@ fn read_cluster_head_size(file_path: &std::path::Path, cluster_position: u64) ->
     Ok((4 + n) as u64)
 }
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 pub struct ExtractArgs {
     /// Fichier Matroska source.
     pub file: PathBuf,
@@ -126,43 +126,125 @@ struct Extraction {
 }
 
 pub fn run(args: ExtractArgs) -> Result<()> {
-    // Détection automatique du mode si l'utilisateur a fourni des specs sans -m.
-    // Le vrai mkvextract déduit le mode de la position du premier argument non option.
-    let mut specs = args.specs.clone();
-    
-    // Si aucun mode explicite et aucun spec : afficher l'usage complet (comme l'oracle)
-    if args.mode == "tracks" && specs.is_empty() {
-        print!("{}", include_str!("usage_mkvextract.txt"));
-        std::process::exit(2);
-    }
-    
-    let mode = if args.mode == "tracks" && !specs.is_empty() {
-        // Le premier spec est-il un nom de mode connu ?
-        const KNOWN_MODES: &[&str] = &["tracks", "chapters", "tags", "attachments", "cuesheet", "cues", "timestamps_v2"];
-        let first = specs[0].clone();
-        if KNOWN_MODES.contains(&first.as_str()) {
-            // C'est un nom de mode : le retirer des specs et l'utiliser comme mode.
-            specs.remove(0);
-            first
-        } else {
-            // Pas un nom de mode reconnu : laisser "tracks" par défaut.
-            "tracks".to_string()
+    let commands = split_extraction_commands(&args);
+
+    for (mode, specs) in commands {
+        let mode_args = ExtractArgs { specs, ..args.clone() };
+        match mode.as_str() {
+            "tracks" => run_tracks_mode(mode_args)?,
+            "chapters" => run_chapters_mode(mode_args)?,
+            "tags" => run_tags_mode(mode_args)?,
+            "attachments" => run_attachments_mode(mode_args)?,
+            "cuesheet" => run_cuesheet_mode(mode_args)?,
+            "cues" => run_cues_mode(mode_args)?,
+            "timestamps_v2" => run_timestamps_mode(mode_args)?,
+            _ => anyhow::bail!("Mode d'extraction inconnu : {}", mode),
         }
-    } else {
-        args.mode.clone()
-    };
+    }
+    Ok(())
+}
 
-    let args = ExtractArgs { specs, ..args };
+/// Découpe la ligne de commande en commandes `(mode, specs)`.
+/// Les noms de modes ne sont reconnus qu'en position de mode, pas dans les
+/// chemins de sortie (un chemin peut contenir « chapters », etc.).
+fn split_extraction_commands(args: &ExtractArgs) -> Vec<(String, Vec<String>)> {
+    const KNOWN_MODES: &[&str] = &[
+        "tracks", "chapters", "tags", "attachments", "cuesheet", "cues", "timestamps_v2",
+    ];
 
-    match mode.as_str() {
-        "tracks" => run_tracks_mode(args),
-        "chapters" => run_chapters_mode(args),
-        "tags" => run_tags_mode(args),
-        "attachments" => run_attachments_mode(args),
-        "cuesheet" => run_cuesheet_mode(args),
-        "cues" => run_cues_mode(args),
-        "timestamps_v2" => run_timestamps_mode(args),
-        _ => anyhow::bail!("Mode d'extraction inconnu : {}", mode),
+    if args.mode != "tracks" {
+        return vec![(args.mode.clone(), args.specs.clone())];
+    }
+    if args.specs.is_empty() {
+        return vec![("tracks".to_string(), Vec::new())];
+    }
+
+    let mut commands = Vec::new();
+    let mut current_mode = "tracks".to_string();
+    let mut current_specs = Vec::new();
+
+    for spec in &args.specs {
+        if KNOWN_MODES.contains(&spec.as_str()) {
+            if !current_specs.is_empty() || current_mode != "tracks" {
+                commands.push((current_mode, std::mem::take(&mut current_specs)));
+            }
+            current_mode = spec.clone();
+        } else {
+            current_specs.push(spec.clone());
+        }
+    }
+
+    if !current_specs.is_empty() || commands.is_empty() {
+        commands.push((current_mode, current_specs));
+    }
+    commands
+}
+
+fn unlace_frames(block: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let first = *block.first()?;
+    let varint_len = if first == 0 { 8 } else { (first.leading_zeros() + 1) as usize };
+    if block.len() < varint_len + 3 {
+        return None;
+    }
+    let flags = block[varint_len + 2];
+    crate::common::aac::unlace_xiph_frames(flags, &block[varint_len + 3..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(specs: &[&str]) -> ExtractArgs {
+        ExtractArgs {
+            file: PathBuf::from("input.mkv"),
+            mode: "tracks".to_string(),
+            specs: specs.iter().map(|s| s.to_string()).collect(),
+            output: PathBuf::from("."),
+        }
+    }
+
+    #[test]
+    fn split_track_spec_and_following_mode() {
+        let commands = split_extraction_commands(&args(&[
+            "tracks",
+            "0:/tmp/video.h264",
+            "chapters",
+            "/tmp/chapters.xml",
+        ]));
+        assert_eq!(commands, vec![
+            ("tracks".to_string(), vec!["0:/tmp/video.h264".to_string()]),
+            ("chapters".to_string(), vec!["/tmp/chapters.xml".to_string()]),
+        ]);
+    }
+
+    #[test]
+    fn keep_path_containing_mode_name() {
+        let commands = split_extraction_commands(&args(&["chapters", "/tmp/chapters/output.xml"]));
+        assert_eq!(commands, vec![(
+            "chapters".to_string(),
+            vec!["/tmp/chapters/output.xml".to_string()],
+        )]);
+    }
+
+    #[test]
+    fn xiph_frames_are_split_before_aac_writing() {
+        // SimpleBlock : track=2, timestamp=0, flags=lacing Xiph, compteur=1,
+        // puis deux tailles de frame (2 et 3 octets) et leurs données.
+        let block = [0x82, 0x00, 0x00, 0x02, 0x01, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let frames = unlace_frames(&block).unwrap();
+        assert_eq!(frames, vec![vec![0xaa, 0xbb], vec![0xcc, 0xdd, 0xee]]);
+    }
+
+    #[test]
+    fn aac_adts_header_matches_lc_stereo_48khz_example() {
+        let config = crate::common::aac::AacConfig {
+            id: 0,
+            profile: 1,
+            sampling_frequency_index: 3,
+            channels: 2,
+        };
+        let header = crate::common::aac::adts_header(&config, 430).unwrap();
+        assert_eq!(header, [0xff, 0xf1, 0x4c, 0x80, 0x36, 0xbf, 0xfc]);
     }
 }
 
@@ -303,26 +385,37 @@ fn extract_streaming(
                 }
                 crate::common::ids::SIMPLEBLOCK_ID => {
                     let block = reader.read_data(size)?;
-                    if let Some((track_number, timestamp, frame)) = parse_simpleblock(&block) {
+                    if let Some((track_number, timestamp, frames)) = parse_simpleblock_frames(&block) {
                         // Track number dans le SimpleBlock = 1-based ; track ID = track_number - 1.
                         let track_id = track_number.wrapping_sub(1);
                         if wanted_ids.contains(&track_id) {
                             if let Some(widx) = id_to_widx.get(&track_id) {
-                                let ts_ms = crate::common::pure_streams::tscale_to_ms(cluster_ts + timestamp, timecode_scale);
-                                write_pure_frame(&mut writers[*widx], &mut srt_counters[*widx], &extractions[*widx], frame, ts_ms, 0, &mut ogg_states[*widx], &mut prev_blocksizes[*widx], &mut samples[*widx], &mut prev_timestamps[*widx], &mut first_nal_ever)?;
+                                for (frame_index, frame) in frames.iter().enumerate() {
+                                    let ts_ms = crate::common::pure_streams::tscale_to_ms(
+                                        cluster_ts + timestamp,
+                                        timecode_scale,
+                                    ) + frame_index as u64;
+                                    write_pure_frame(&mut writers[*widx], &mut srt_counters[*widx], &extractions[*widx], frame, ts_ms, 0, &mut ogg_states[*widx], &mut prev_blocksizes[*widx], &mut samples[*widx], &mut prev_timestamps[*widx], &mut first_nal_ever)?;
+                                }
                             }
                         }
                     }
                 }
                 crate::common::ids::BLOCKGROUP_ID => {
                     let blockgroup = reader.read_data(size)?;
-                    if let Some((track_number, timestamp, frame, duration)) = parse_blockgroup(&blockgroup) {
+                    if let Some((track_number, timestamp, frames, duration)) = parse_blockgroup_frames(&blockgroup) {
                         let track_id = track_number.wrapping_sub(1);
                         if wanted_ids.contains(&track_id) {
                             if let Some(widx) = id_to_widx.get(&track_id) {
-                                let ts_ms = crate::common::pure_streams::tscale_to_ms(cluster_ts + timestamp, timecode_scale);
-                                let dur_ms = crate::common::pure_streams::tscale_to_ms(duration as i64, timecode_scale);
-                                write_pure_frame(&mut writers[*widx], &mut srt_counters[*widx], &extractions[*widx], &frame, ts_ms, dur_ms, &mut ogg_states[*widx], &mut prev_blocksizes[*widx], &mut samples[*widx], &mut prev_timestamps[*widx], &mut first_nal_ever)?;
+                                for (frame_index, frame) in frames.iter().enumerate() {
+                                    let ts_ms = crate::common::pure_streams::tscale_to_ms(
+                                        cluster_ts + timestamp,
+                                        timecode_scale,
+                                    );
+                                    let dur_ms = crate::common::pure_streams::tscale_to_ms(duration as i64, timecode_scale);
+                                    let frame_ts_ms = ts_ms + (frame_index as u64 * dur_ms / frames.len().max(1) as u64);
+                                    write_pure_frame(&mut writers[*widx], &mut srt_counters[*widx], &extractions[*widx], frame, frame_ts_ms, dur_ms / frames.len().max(1) as u64, &mut ogg_states[*widx], &mut prev_blocksizes[*widx], &mut samples[*widx], &mut prev_timestamps[*widx], &mut first_nal_ever)?;
+                                }
                             }
                         }
                     }
@@ -398,37 +491,18 @@ fn parse_simpleblock(block: &[u8]) -> Option<(u64, i64, &[u8])> {
 /// 0x86/0x84 -> lace+1 frames ; flags 0x80 -> 1 frame même avec un 1er octet
 /// de données valant 33). Sans ça, 62 blocks Yo donnent 34 timestamps au lieu
 /// de 1 (2046 de trop).
-fn parse_simpleblock_frames(block: &[u8]) -> Option<(u64, i64, u64)> {
+fn parse_simpleblock_frames(block: &[u8]) -> Option<(u64, i64, Vec<Vec<u8>>)> {
+    let (track_number, timestamp, frames) = parse_simpleblock_laced(block)?;
+    Some((track_number, timestamp, frames))
+}
+
+fn parse_simpleblock_laced(block: &[u8]) -> Option<(u64, i64, Vec<Vec<u8>>)> {
     let (track_number, timestamp, frame) = parse_simpleblock(block)?;
-    // Flags : octet juste après le VINT track + le ts int16.
     let first = block[0];
     let varint_len = if first == 0 { 8 } else { (first.leading_zeros() + 1) as usize };
     let flags = block.get(varint_len + 2).copied().unwrap_or(0);
-    // Lacing Xiph actif seulement si un bit de lacing (0x02/0x04) est armé.
-    let n_frames = if (flags & 0x06) != 0 && !frame.is_empty() {
-        let b0 = frame[0];
-        if b0 < 255 {
-            (b0 as u64) + 1
-        } else {
-            // 255 : nombre supplémentaire en VINT après le 255.
-            // (cas rarissime ; on retombe sur 255 frames si décodage impossible)
-            let mut extra = 0u64;
-            let mut j = 1usize;
-            while j < frame.len() {
-                let v = crate::common::ebml::decode_vint_data(&frame[j..]);
-                if v == 0 { break; }
-                extra += v;
-                // longueur de cette VINT : on recalcule via le premier octet
-                let b = frame[j];
-                let len = if b == 0 { 1 } else { (8 - b.leading_zeros() as usize).max(1) };
-                j += len;
-            }
-            255 + extra
-        }
-    } else {
-        1
-    };
-    Some((track_number, timestamp, n_frames))
+    let frames = crate::common::aac::unlace_xiph_frames(flags, frame)?;
+    Some((track_number, timestamp, frames))
 }
 
 /// Parse un entier signé big-endian (quelle que soit la longueur).
@@ -448,14 +522,14 @@ fn parse_signed_be(data: &[u8]) -> i64 {
     }
 }
 
-/// Parse un BlockGroup : retourne (track_number, timestamp, frame, duration_ms).
+/// Parse un BlockGroup : retourne (track_number, timestamp, frames, duration).
 /// La durée vient de l'élément Duration (0x4489) s'il est présent, sinon 0.
-fn parse_blockgroup(blockgroup: &[u8]) -> Option<(u64, i64, Vec<u8>, u64)> {
+fn parse_blockgroup_frames(blockgroup: &[u8]) -> Option<(u64, i64, Vec<Vec<u8>>, u64)> {
     use crate::common::ebml::EbmlReader;
     let mut reader = EbmlReader::new(std::io::Cursor::new(blockgroup));
     let mut track_number: Option<u64> = None;
     let mut timestamp: Option<i64> = None;
-    let mut frame: Option<Vec<u8>> = None;
+    let mut frames: Option<Vec<Vec<u8>>> = None;
     let mut duration: u64 = 0;
     loop {
         let id = match reader.read_element_id() { Ok(id) => id, Err(_) => break };
@@ -467,26 +541,17 @@ fn parse_blockgroup(blockgroup: &[u8]) -> Option<(u64, i64, Vec<u8>, u64)> {
             }
             crate::common::ids::BLOCK_ID => {
                 let block = reader.read_data(size).ok()?;
-                if block.is_empty() { continue; }
-                let first = block[0];
-                let k = first.leading_zeros();
-                let varint_len = if first == 0 { 8 } else { (k + 1) as usize };
-                if block.len() < varint_len + 3 { continue; }
-                track_number = Some(crate::common::ebml::decode_vint_data(&block[..varint_len]));
-                let mut i = varint_len;
-                if i + 2 > block.len() { continue; }
-                let raw = ((block[i] as u16) << 8) | (block[i + 1] as u16);
-                timestamp = Some(if block[i] & 0x80 != 0 { (raw as i16) as i64 } else { raw as i64 });
-                i += 2;
-                if i >= block.len() { continue; }
-                i += 1;
-                frame = Some(block[i..].to_vec());
+                frames = parse_simpleblock_frames(&block).map(|(_, _, frames)| frames);
+                if let Some((tn, ts, _)) = parse_simpleblock(&block) {
+                    track_number = Some(tn);
+                    timestamp = Some(ts);
+                }
             }
             _ => { let _ = reader.read_data(size).ok()?; }
         }
     }
-    match (track_number, timestamp, frame) {
-        (Some(tn), Some(ts), Some(f)) => Some((tn, ts, f, duration)),
+    match (track_number, timestamp, frames) {
+        (Some(tn), Some(ts), Some(frames)) => Some((tn, ts, frames, duration)),
         _ => None,
     }
 }
@@ -608,6 +673,13 @@ fn write_pure_frame<W: Write>(
             }
         }
         crate::common::pure_streams::StreamKind::Raw => {
+            if ext.codec_id == "A_AAC" {
+                let config = crate::common::aac::parse_audio_specific_config(&ext.codec_private)
+                    .ok_or_else(|| anyhow::anyhow!("Track {} contains invalid AAC CodecPrivate data", ext.track_id))?;
+                let header = crate::common::aac::adts_header(&config, frame.len())
+                    .ok_or_else(|| anyhow::anyhow!("AAC frame is too large for an ADTS header"))?;
+                w.write_all(&header)?;
+            }
             w.write_all(frame)?;
         }
         crate::common::pure_streams::StreamKind::Srt => {
@@ -1698,13 +1770,13 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
                         // Filtre par TrackNumber de la piste TID demandée.
                         let block_data = sub_ebml.read_data(sub_size)?;
                         if !block_data.is_empty() {
-                            if let Some((block_tnum, block_ts, n_frames)) = parse_simpleblock_frames(&block_data) {
+                            if let Some((block_tnum, block_ts, frames)) = parse_simpleblock_frames(&block_data) {
                                 if block_tnum == tnum {
                                     // Le timestamp du block est RELATIF au timecode du
                                     // cluster : le vrai mkvextract ajoute le timecode du
                                     // cluster (GlobalTimestamp de libmatroska).
                                     let absolute_ts = cluster_ts + block_ts;
-                                    for idx in 0..n_frames {
+                                    for (idx, _frame) in frames.iter().enumerate() {
                                         timestamps.push((
                                             absolute_ts * tc_scale + idx as i64 * default_dur,
                                             default_dur,
@@ -1718,12 +1790,11 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
                         // DefaultDuration×NumberFrames, puis durée/NumberFrames par frame
                         // (tracks.cpp:192-207). Timestamp ABSOLU (cf. SimpleBlock).
                         let blockgroup_data = sub_ebml.read_data(sub_size)?;
-                        if let Some((block_tnum, block_ts, _frame, dur)) = parse_blockgroup(&blockgroup_data) {
+                        if let Some((block_tnum, block_ts, frames, dur)) = parse_blockgroup_frames(&blockgroup_data) {
                             if block_tnum == tnum {
                                 let absolute_ts = cluster_ts + block_ts;
                                 let duration = if dur > 0 { (dur as i64) * tc_scale } else { default_dur };
-                                let n_frames = if dur > 0 { 1 } else { 1 };
-                                for idx in 0..n_frames {
+                                for (idx, _frame) in frames.iter().enumerate() {
                                     timestamps.push((
                                         (absolute_ts + idx as i64) * tc_scale,
                                         duration,
@@ -1735,10 +1806,10 @@ fn run_timestamps_mode(args: ExtractArgs) -> Result<()> {
                         // Block isolé (rare) : traité comme un SimpleBlock.
                         let block_data = sub_ebml.read_data(sub_size)?;
                         if !block_data.is_empty() {
-                            if let Some((block_tnum, block_ts, n_frames)) = parse_simpleblock_frames(&block_data) {
+                            if let Some((block_tnum, block_ts, frames)) = parse_simpleblock_frames(&block_data) {
                                 if block_tnum == tnum {
                                     let absolute_ts = cluster_ts + block_ts;
-                                    for idx in 0..n_frames {
+                                    for (idx, _frame) in frames.iter().enumerate() {
                                         timestamps.push((
                                             (absolute_ts + idx as i64) * tc_scale,
                                             default_dur,

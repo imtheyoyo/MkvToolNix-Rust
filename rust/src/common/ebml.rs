@@ -64,8 +64,8 @@ impl<R: Read> EbmlReader<R> {
     pub fn read_element_size(&mut self) -> Result<(u64, bool)> {
         let (bytes, total) = self.read_vint_bytes()?;
         // Tous les bits de données à 1 => taille inconnue.
-        let data_bits = total as u32 * 8 - 1;
-        let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
+        // Le masque doit porter sur les 7n bits de DATA, pas sur 8n-1 bits.
+        let mask = if total >= 10 { u64::MAX } else { (1u64 << (7 * total)) - 1 };
         let size = decode_vint_data(&bytes);
         let size_unknown = (size & mask) == mask;
         Ok((size, size_unknown))
@@ -198,6 +198,14 @@ pub fn encode_element_id(id: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_unknown_size() {
+        let mut cursor = std::io::Cursor::new([0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let mut reader = EbmlReader::new(&mut cursor);
+        let (_, unknown) = reader.read_element_size().unwrap();
+        assert!(unknown);
+    }
 
     /// La VINT encodée d'une taille doit être lue par read_element_size()
     /// en donnant la taille réelle, sans erreur.

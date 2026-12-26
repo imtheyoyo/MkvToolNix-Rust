@@ -2,6 +2,7 @@
 //! Ce module est le pendant Rust de `src/common/` du C++ original.
 
 pub mod ebml;
+pub mod aac;
 pub mod matroska;
 pub mod ids;
 pub mod util;

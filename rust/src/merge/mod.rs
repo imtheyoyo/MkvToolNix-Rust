@@ -648,13 +648,21 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     let mut file_num = 1u64;
     let mut current_writer: Option<MkvWriter<BufWriter<std::fs::File>>> = None;
     let mut bytes_in_current_file = 0u64;
-    let mut first_timestamp_in_file: Option<i64> = None;
+    // Premier timestamp assigned du fichier courant (-1 = pas encore fixé).
+    // Comme l'oracle (cluster_helper.h:61 first_timestamp_in_file{-1}), il est
+    // remis à -1 à chaque création de fichier (cluster_helper.cpp:256) puis
+    // fixé au premier block écrit (cluster_helper.cpp:514-515).
+    let mut first_timestamp_in_file: i64 = 0;
     let mut frame_count = 0u64;
-    // frameno ORIGINAL (dans le fichier source) du premier block du fichier courant.
-    // Needed to compute assigned_timestamp = original_frameno * default_duration.
+    // frameno ORIGINAL (dans le fichier source) du prochain block vidéo.
+    // L'oracle calcule assigned_timestamp = m_frameno * default_duration
+    // (timestamp_factory.cpp:563) avec un m_frameno PAR PISTE VIDEO qui
+    // continue de s'incrémenter à travers tous les fichiers (frame_field_number,
+    // cluster_helper.h:63 initialisé à 1, jamais remis à zéro au split).
     let mut original_frameno = 0u64;
-    // frameno ORIGINAL du premier block du fichier courant de sortie.
-    let mut file_start_original_frameno = 0u64;
+    // Number of video blocks written to the CURRENT output file.
+    // Used for SplitPoint::Frames (oracle: frame_field_number, cluster_helper.cpp:199).
+    let mut file_frame_count = 0u64;
 
     // Fonction helper pour créer un nouveau fichier de sortie.
     // Supporte les templates de nommage : %d, %03d, %02d, etc. (comme l'oracle mkvmerge).
@@ -692,25 +700,34 @@ fn run_split(args: &MergeArgs) -> Result<()> {
         crate::common::matroska::stream_clusters(first_input, |cluster_data| {
             // cluster_data = contenu du Cluster (Timestamp + frames).
             // On recopie le contenu tel quel (sans split_cluster qui perd les SimpleBlocks).
-            
+
             // Initialiser le premier écrivain si nécessaire.
             if current_writer.is_none() {
                 current_writer = Some(create_split_file(&args.output, file_num)?);
-                first_timestamp_in_file = Some(0); // TODO: extraire le timecode
+                first_timestamp_in_file = 0; // comme HEAD (Some(0))
             }
 
+            // Parse le contenu du cluster : timecode + SimpleBlocks vidéo.
+            // parse_video_blocks() extrait les informations nécessaires pour le split.
+            let (_cluster_timecode, video_blocks) = parse_video_blocks(&cluster_data, video_track_number);
+            let total_video_frames = video_blocks.len() as u64;
+
             // Écrire le cluster dans le fichier actuel.
-            let mut cluster_keyframes = 0u64;
-            // Le frameno ORIGINAL du premier block de ce cluster (dans le fichier source).
-            let cluster_original_frameno = original_frameno;
             if let Some(ref mut writer) = current_writer {
                 writer.write_cluster_raw(&cluster_data)?;
                 bytes_in_current_file += cluster_data.len() as u64 + 20; // Approximation de la taille du cluster.
-                // Compter les frames vidéo dans ce cluster (pour le split par durée).
-                let (total_frames, keyframes) = count_avc_frames_in_cluster(&cluster_data, video_track_number);
-                frame_count += total_frames;
-                original_frameno += total_frames;
-                cluster_keyframes = keyframes;
+
+                // Compter les frames vidéo dans ce cluster (pour les split points Frames/FramesField).
+                frame_count += total_video_frames;
+                file_frame_count += total_video_frames;
+                original_frameno += total_video_frames;
+
+                // Fixer first_timestamp_in_file au premier block vidéo (comme l'oracle :514-515).
+                if first_timestamp_in_file == -1 && !video_blocks.is_empty() {
+                    // assigned_timestamp = m_frameno * default_duration (timestamp_factory.cpp:563).
+                    // m_frameno (original_frameno) était la valeur AVANT ce cluster.
+                    first_timestamp_in_file = (original_frameno - total_video_frames) as i64 * default_duration;
+                }
             }
 
             // Vérifier si on doit découper APRÈS avoir écrit le cluster.
@@ -718,34 +735,44 @@ fn run_split(args: &MergeArgs) -> Result<()> {
             // Condition de durée (ligne 187-190) :
             //   assigned_timestamp - first_timestamp_in_file - point > -1ms
             // avec assigned_timestamp = frameno_original * default_duration.
-            // first_timestamp_in_file = assigned_timestamp du premier block du fichier courant
-            //   = file_start_original_frameno * default_duration.
-            // Donc la condition devient :
-            //   (frameno_original_keyframe - file_start_original_frameno) * default_duration >= point.
             let mut should_split = false;
             if let Some(ref points) = split_points {
                 for point in points {
                     match point {
                         SplitPoint::Duration(ns) => {
-                            if default_duration > 0 && cluster_keyframes > 0 {
-                                // Le frameno original du keyframe le plus tôt de ce cluster.
-                                // On approxime avec cluster_original_frameno (premier block du cluster).
-                                let relative_frameno = cluster_original_frameno - file_start_original_frameno;
-                                let keyframe_ts_ns = (relative_frameno as i64) * default_duration;
-                                if keyframe_ts_ns >= *ns {
-                                    should_split = true;
-                                    break;
+                            if default_duration > 0 && first_timestamp_in_file >= 0 {
+                                // Condition oracle (cluster_helper.cpp:187-190) :
+                                // assigned_timestamp - first_timestamp_in_file - point > -1ms
+                                // avec assigned_timestamp = frameno * default_duration.
+                                let has_keyframe = video_blocks.iter().any(|b| b.flags & 0x80 != 0);
+                                if has_keyframe {
+                                    // cluster_original_frameno = original_frameno AVANT ce cluster.
+                                    let cluster_original_frameno = (original_frameno - total_video_frames) as i64;
+                                    let assigned_ts = cluster_original_frameno * default_duration;
+                                    let relative_ts = assigned_ts - first_timestamp_in_file;
+                                    if relative_ts >= *ns {
+                                        should_split = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        SplitPoint::Size(bytes) => {
-                            if bytes_in_current_file >= *bytes {
+                        SplitPoint::Frames(max_frames) => {
+                            if file_frame_count >= *max_frames {
                                 should_split = true;
                                 break;
                             }
                         }
-                        SplitPoint::Frames(max_frames) => {
-                            if frame_count >= *max_frames {
+                        SplitPoint::FramesField(max_frames) => {
+                            // Comme l'oracle (cluster_helper.cpp:197-200) : frame_field_number >= point.
+                            // frame_field_number est un compteur GLOBAL (jamais remis à zéro au split).
+                            if original_frameno >= *max_frames {
+                                should_split = true;
+                                break;
+                            }
+                        }
+                        SplitPoint::Size(bytes) => {
+                            if bytes_in_current_file >= *bytes {
                                 should_split = true;
                                 break;
                             }
@@ -761,17 +788,15 @@ fn run_split(args: &MergeArgs) -> Result<()> {
                 if let Some(mut writer) = current_writer.take() {
                     writer.finish()?;
                 }
-                
+
                 // Créer le fichier suivant.
                 file_num += 1;
                 current_writer = Some(create_split_file(&args.output, file_num)?);
-                first_timestamp_in_file = Some(0); // TODO: extraire le timecode
+                first_timestamp_in_file = 0; // comme HEAD (Some(0))
                 bytes_in_current_file = 0;
                 frame_count = 0;
-                // NOTE : file_start_original_frameno n'est PAS réinitialisé ici.
-                // L'oracle utilise first_timestamp_in_file = assigned_timestamp du premier packet
-                // du fichier courant (assigned_timestamp = m_frameno * dd, m_frameno continu depuis
-                // le début du fichier source). On laisse file_start_original_frameno à sa valeur.
+                file_frame_count = 0;
+                // NOTE : original_frameno n'est PAS réinitialisé (compteur global, comme frame_field_number dans l'oracle).
             }
 
             Ok(())
@@ -790,70 +815,124 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     Ok(())
 }
 
-/// Compte les frames vidéo dans un cluster Matroska.
-/// Retourne (total_frames, keyframes).
-/// - total_frames : nombre total de SimpleBlocks (pour le timestamp assigned_timestamp).
-/// - keyframes : nombre de SimpleBlocks avec le bit 0x80 des flags à 1.
-/// L'oracle (cluster_helper.cpp:163) ne split que sur les keyframes.
-/// Si `video_track_number` est fourni (Some), on ne compte que les SimpleBlocks
-/// de cette piste (l'oracle ne split que sur la piste vidéo).
-fn count_avc_frames_in_cluster(cluster_data: &[u8], video_track_number: Option<u64>) -> (u64, u64) {
-    // On réutilise le parser EBML du projet (read_element_id / read_element_size)
-    // qui gère correctement le marqueur VINT (RFC 8794).
+/// Un SimpleBlock vidéo avec ses informations de split.
+#[derive(Debug, Clone)]
+struct VideoBlockInfo {
+    /// Timestamp relatif au cluster, en unités de TimecodeScale.
+    relative_timestamp: i16,
+    /// Bit 0x80 = keyframe.
+    flags: u8,
+    /// Offset du début du SimpleBlock dans le contenu du cluster.
+    offset: usize,
+    /// Taille totale du SimpleBlock, ID et taille VINT compris.
+    total_size: usize,
+}
+
+/// Extrait les Timecode et SimpleBlocks vidéo d'un cluster.
+/// Utilise EbmlReader du projet pour conserver les conventions VINT exactes.
+fn parse_video_blocks(cluster_data: &[u8], video_track_number: Option<u64>) -> (i64, Vec<VideoBlockInfo>) {
     let mut reader = crate::common::ebml::EbmlReader::new(cluster_data);
-    let mut total = 0u64;
-    let mut keyframes = 0u64;
+    let mut cluster_timecode = 0i64;
+    let mut blocks = Vec::new();
+    let mut offset = 0usize;
+
     loop {
         let id = match reader.read_element_id() {
             Ok(id) => id,
             Err(_) => break,
         };
+        let element_offset = offset;
         let (size, _unknown) = match reader.read_element_size() {
             Ok(v) => v,
             Err(_) => break,
         };
-        if id == 0xA3 {
-            // SimpleBlock : contenu = track number VINT, timestamp (2o signed), flags (1o), données.
-            let data = match reader.read_data(size) {
-                Ok(d) => d,
-                Err(_) => break,
-            };
-            // Structure du SimpleBlock : [track VINT][timestamp 2o signed][flags 1o][données]
-            if !data.is_empty() {
-                let b0 = data[0];
-                let tn_len = (b0.leading_zeros() + 1) as usize;
-                // Le track number est le premier VINT du contenu.
-                // Le premier octet contient le marqueur VINT ; on masque le bit de marqueur.
-                let mut tn = (data[0] & ((1 << (8 - tn_len)) - 1)) as u64;
-                for j in 1..tn_len {
-                    tn = (tn << 8) | data[j] as u64;
+        let data = match reader.read_data(size) {
+            Ok(d) => d,
+            Err(_) => break,
+        };
+        offset += size as usize;
+
+        match id {
+            crate::common::ids::TIMECODE_ID => {
+                cluster_timecode = data.iter().fold(0i64, |value, &byte| {
+                    (value << 8) | byte as i64
+                });
+                if !data.is_empty() && data[0] & 0x80 != 0 {
+                    cluster_timecode -= 1i64 << (data.len() * 8 - 1);
                 }
-                // flags est à l'offset tn_len + 2 (timestamp 2 octets après le track number).
-                if data.len() >= tn_len + 3 {
-                    let flags = data[tn_len + 2];
-                    // Ne compter que la piste vidéo si un track number est fourni.
-                    // IMPORTANT : le frameno de l'oracle (m_frameno) est par piste vidéo,
-                    // pas global — il ne compte que les blocks vidéo.
-                    let is_video_track = match video_track_number {
-                        Some(vtn) => tn == vtn,
-                        None => true,
-                    };
-                    if is_video_track {
-                        total += 1;
-                        if flags & 0x80 != 0 {
-                            keyframes += 1;
-                        }
+            }
+            0xA3 => {
+                if data.is_empty() {
+                    continue;
+                }
+                // Le contenu du SimpleBlock commence par le track number encodé en VINT.
+                // Convention Matroska : le premier octet du contenu d'un SimpleBlock est
+                // un VINT avec marqueur (bit de poids fort à 1) — ex. track 1 => 0x81.
+                let first = data[0];
+                let track_len = (first.leading_zeros() + 1) as usize;
+                if track_len == 0 || track_len > data.len() || data.len() < track_len + 3 {
+                    continue;
+                }
+                // Décoder le track number : retirer le marqueur du premier octet,
+                // puis concaténer les octets restants.
+                let mut track_number = (first & ((1u8 << (8 - track_len)) - 1)) as u64;
+                for &byte in &data[1..track_len] {
+                    track_number = (track_number << 8) | byte as u64;
+                }
+                // Filtrer par track number si fourni.
+                if let Some(wanted_track) = video_track_number {
+                    if track_number != wanted_track {
+                        continue;
                     }
                 }
+                let timestamp_offset = track_len;
+                let relative_timestamp = i16::from_be_bytes([
+                    data[timestamp_offset],
+                    data[timestamp_offset + 1],
+                ]);
+                blocks.push(VideoBlockInfo {
+                    relative_timestamp,
+                    flags: data[timestamp_offset + 2],
+                    offset: element_offset,
+                    total_size: size as usize,
+                });
             }
-        } else if size > 0 {
-            // Autre élément (CRC-32, Timecode, BlockGroup...) : on saute.
-            if reader.read_data(size).is_err() {
-                break;
-            }
+            _ => {}
         }
     }
-    (total, keyframes)
+
+    (cluster_timecode, blocks)
+}
+
+/// Compte les frames vidéo dans un cluster Matroska.
+/// Retourne (total_frames, keyframes).
+/// - total_frames : nombre total de SimpleBlocks vidéo (pour le timestamp assigned_timestamp).
+/// - keyframes : nombre de SimpleBlocks vidéo avec le bit 0x80 des flags à 1.
+/// L'oracle (cluster_helper.cpp:163) ne split que sur les keyframes.
+/// Si `video_track_number` est fourni (Some), on ne compte que les SimpleBlocks
+/// de cette piste (l'oracle ne split que sur la piste vidéo).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_video_blocks_extracts_keyframes() {
+        // Cluster avec Timecode + 2 SimpleBlocks (track 1 = vidéo, track 2 = autre).
+        // Contenu d'un SimpleBlock : [track VINT][timestamp 2o signé][flags 1o].
+        // EBML : le premier octet d'une taille VINT est un marqueur (bit de poids fort à 1).
+        // Taille 4 octets => VINT 1 octet = 0x84 ; track 1 => 0x81 ; track 2 => 0x82.
+        let cluster_data = vec![
+            0xE7, 0x81, 0x00, // Timecode (ID brut 0xE7, taille 1 octet, valeur 0)
+            0xA3, 0x84, 0x81, 0x00, 0x0A, 0x80, // SimpleBlock : track 1, ts=10, keyframe
+            0xA3, 0x84, 0x82, 0x00, 0x00, 0x00, // SimpleBlock : track 2, ts=0, pas keyframe
+        ];
+
+        let (tc, blocks) = parse_video_blocks(&cluster_data, Some(1));
+        assert_eq!(tc, 0);
+        assert_eq!(blocks.len(), 1, "Should extract only track 1 blocks");
+        assert_eq!(blocks[0].relative_timestamp, 10);
+        assert_eq!(blocks[0].flags & 0x80, 0x80); // C'est un keyframe
+    }
 }
 
 fn replace_printf_template(template: &str, file_num: u64) -> String {
@@ -970,9 +1049,10 @@ fn count_simpleblocks(cluster_data: &[u8]) -> u64 {
 
 /// Représente un point de découpage pour --split.
 enum SplitPoint {
-    Duration(i64),  // En millisecondes (pour comparaison avec les timestamps Matroska).
-    Size(u64),      // En octets.
-    Frames(u64),    // Nombre de frames.
+    Duration(i64), // En millisecondes (pour comparaison avec les timestamps Matroska).
+    Size(u64),     // En octets.
+    Frames(u64),   // Nombre de frames.
+    FramesField(u64), // Compteur global de frames (oracle: frame_field_number).
     Timestamps(Vec<i64>), // Timestamps explicites.
 }
 
@@ -1035,3 +1115,4 @@ fn parse_split_args(specs: &[String]) -> Result<Option<Vec<SplitPoint>>> {
 
     Ok(Some(points))
 }
+

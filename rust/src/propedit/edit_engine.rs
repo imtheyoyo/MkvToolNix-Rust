@@ -461,6 +461,49 @@ fn property_container<'a>(track: &'a mut Element, prop: &Property) -> Result<&'a
 // Édition complète d'un fichier
 // ============================================================================
 
+/// Les propriétés de Segment Information ne sont applicables qu'au sélecteur
+/// `segment_info` (ou au sélecteur par défaut).
+fn is_segment_info_property(prop: &Property) -> bool {
+    matches!(
+        prop.id,
+        TITLE_ID
+            | DATE_UTC_ID
+            | SEGMENT_FILENAME_ID
+            | PREV_FILENAME_ID
+            | NEXT_FILENAME_ID
+            | SEGMENT_UID_ID
+            | PREV_UID_ID
+            | NEXT_UID_ID
+            | MUXINGAPP_ID
+            | WRITINGAPP_ID
+    )
+}
+
+/// Applique uniquement les changements du type de cible demandé.
+/// Retourne true si au moins un changement a été appliqué.
+fn apply_property_changes(
+    master: &mut Element,
+    args: &super::PropeditArgs,
+    segment_info: bool,
+) -> Result<bool> {
+    let mut applied = false;
+    for (change_type, specs) in [
+        (ChangeType::Add, &args.adds),
+        (ChangeType::Set, &args.sets),
+        (ChangeType::Delete, &args.deletes),
+    ] {
+        for spec in specs {
+            for change in parse_change_spec(change_type, spec)? {
+                if is_segment_info_property(&change.prop) == segment_info {
+                    apply_change(master, &change)?;
+                    applied = true;
+                }
+            }
+        }
+    }
+    Ok(applied)
+}
+
 /// Édite un fichier Matroska en place selon les spécifications CLI.
 pub fn edit_file(file: &Path, args: &super::PropeditArgs) -> Result<()> {
     // 1. Vérifier l'unicité des propriétés dans les specs --add
@@ -506,99 +549,95 @@ pub fn edit_file(file: &Path, args: &super::PropeditArgs) -> Result<()> {
         println!("Error: The file '{}' is not a Matroska file or it could not be found.", file.display());
         std::process::exit(2);
     }
-    let (segment_size, segment_size_unknown) = reader.read_element_size()?;
+    let (segment_size, _segment_size_unknown) = reader.read_element_size()?;
     
     // 4. Parcourir les éléments du segment pour trouver Tracks
     let segment_data = reader.read_data(segment_size)?;
     let mut segment_cursor = std::io::Cursor::new(segment_data);
     let mut segment_reader = EbmlReader::new(&mut segment_cursor);
     
+    let mut info_element: Option<Element> = None;
     let mut track_entries: Vec<Element> = Vec::new();
     let segment_end = segment_size; // Position relative dans segment_data
-    
+
     while segment_reader.position() < segment_end {
-        let pos_before_id = segment_reader.position();
         let elem_id = segment_reader.read_element_id()?;
         let (elem_size, _unknown) = segment_reader.read_element_size()?;
-        
-        if elem_id == TRACKS_ID {
-            // Trouvé Tracks : extraire les TrackEntry, puis on n'a plus besoin
-            // de parcourir le reste du segment (recopié brut à la réécriture).
-            let tracks_data = segment_reader.read_data(elem_size)?;
-            let tracks_len = tracks_data.len() as u64;
-            
-            let mut tracks_cursor = std::io::Cursor::new(tracks_data);
-            let mut tracks_reader = EbmlReader::new(&mut tracks_cursor);
-            let tracks_end = tracks_reader.position() + tracks_len;
-            
-            while tracks_reader.position() < tracks_end {
-                let track_id = tracks_reader.read_element_id()?;
-                let (track_size, _) = tracks_reader.read_element_size()?;
-                
-                if track_id == TRACKENTRY_ID {
-                    let track_data = tracks_reader.read_data(track_size)?;
-                    // Parser le CONTENU du TrackEntry (ses enfants) en arbre
-                    let track_elem = Element {
-                        id: TRACKENTRY_ID,
-                        data: None,
-                        children: parse_children(&track_data)?,
-                        file_pos: 0,
-                        head_size: 0,
-                    };
-                    track_entries.push(track_elem);
-                } else {
-                    // Sauter les autres éléments
-                    let _ = tracks_reader.read_data(track_size)?;
+
+        if matches!(elem_id, INFO_ID | TRACKS_ID) {
+            let element_data = segment_reader.read_data(elem_size)?;
+            if elem_id == INFO_ID {
+                info_element = Some(Element {
+                    id: INFO_ID,
+                    data: None,
+                    children: parse_children(&element_data)?,
+                    file_pos: 0,
+                    head_size: 0,
+                });
+            } else {
+                let element_len = element_data.len() as u64;
+                let mut tracks_cursor = std::io::Cursor::new(element_data);
+                let mut tracks_reader = EbmlReader::new(&mut tracks_cursor);
+                let tracks_end = tracks_reader.position() + element_len;
+
+                while tracks_reader.position() < tracks_end {
+                    let track_id = tracks_reader.read_element_id()?;
+                    let (track_size, _) = tracks_reader.read_element_size()?;
+
+                    if track_id == TRACKENTRY_ID {
+                        let track_data = tracks_reader.read_data(track_size)?;
+                        track_entries.push(Element {
+                            id: TRACKENTRY_ID,
+                            data: None,
+                            children: parse_children(&track_data)?,
+                            file_pos: 0,
+                            head_size: 0,
+                        });
+                    } else {
+                        let _ = tracks_reader.read_data(track_size)?;
+                    }
                 }
             }
-            break;
         } else {
-            // Sauter les autres éléments du segment
             let _ = segment_reader.read_data(elem_size)?;
         }
     }
     
-    // 5. Appliquer les changements aux TrackEntry
-    //    Les TrackEntry sont déjà parsés en arbres (parse_children).
+    // 5. Appliquer les changements aux cibles demandées.
+    let mut info_modified = false;
     let mut tracks_modified = false;
-    let mut parsed_tracks: Vec<Element> = track_entries.clone();
+    let mut parsed_tracks = track_entries;
+
+    let segment_info_requested = args.edits.is_empty()
+        || args.edits.iter().any(|edit| {
+            matches!(edit.to_ascii_lowercase().as_str(), "segment_info" | "segmentinfo" | "info")
+        });
+    if segment_info_requested {
+        if let Some(info) = info_element.as_mut() {
+            info_modified = apply_property_changes(info, args, true)?;
+        }
+    }
 
     for edit in &args.edits {
         if let Some(track_spec) = edit.strip_prefix("track:") {
             let selector = TrackSelector::parse(track_spec)?;
-
-            if let Some(idx) = find_track_index(&parsed_tracks, &selector)? {
-                // Appliquer les changements sur l'arbre de la piste
-                for spec in &args.adds {
-                    let changes = parse_change_spec(ChangeType::Add, spec)?;
-                    for change in changes {
-                        apply_change(&mut parsed_tracks[idx], &change)?;
-                    }
-                }
-                for spec in &args.sets {
-                    let changes = parse_change_spec(ChangeType::Set, spec)?;
-                    for change in changes {
-                        apply_change(&mut parsed_tracks[idx], &change)?;
-                    }
-                }
-                for spec in &args.deletes {
-                    let changes = parse_change_spec(ChangeType::Delete, spec)?;
-                    for change in changes {
-                        apply_change(&mut parsed_tracks[idx], &change)?;
-                    }
-                }
-                tracks_modified = true;
-            } else {
-                // Piste inexistante pour un sélecteur track:
-                println!("Error: No track corresponding to the edit specification '{}' was found. The file has not been modified.", track_spec);
-                std::process::exit(2);
-            }
+            let idx = find_track_index(&parsed_tracks, &selector)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No track corresponding to the edit specification '{}' was found. The file has not been modified.",
+                    track_spec
+                )
+            })?;
+            tracks_modified |= apply_property_changes(&mut parsed_tracks[idx], args, false)?;
         }
     }
 
-    // 6. Réécrire le fichier en place
-    if tracks_modified {
-        rewrite_file_in_place(file, &parsed_tracks)?;
+    // 6. Réécrire uniquement les éléments modifiés dans le Segment.
+    if info_modified || tracks_modified {
+        rewrite_file_in_place(
+            file,
+            info_modified.then_some(info_element.as_ref().unwrap()),
+            tracks_modified.then_some(&parsed_tracks),
+        )?;
     }
 
     println!("The changes are written to the file.");
@@ -607,84 +646,74 @@ pub fn edit_file(file: &Path, args: &super::PropeditArgs) -> Result<()> {
     Ok(())
 }
 
-/// Réécrit le fichier en place : Header EBML intact, Segment avec Tracks
-/// remplacés par les arbres modifiés, Cluster etc. recopiés tels quels.
-fn rewrite_file_in_place(file: &Path, tracks: &[Element]) -> Result<()> {
+/// Remplace `Info` et/ou `Tracks` dans le Segment. Les autres éléments sont
+/// recopiés sans réencodage de leurs données.
+fn rewrite_file_in_place(
+    file: &Path,
+    info: Option<&Element>,
+    tracks: Option<&[Element]>,
+) -> Result<()> {
     let data = std::fs::read(file)?;
-    let mut cursor = std::io::Cursor::new(data);
+    let mut cursor = std::io::Cursor::new(&data);
     let mut reader = EbmlReader::new(&mut cursor);
 
-    // --- Header EBML : recopié tel quel ---
     let ebml_id = reader.read_element_id()?;
     if ebml_id != EBML_HEADER_ID {
         bail!("Pas un Matroska");
     }
     let (ebml_size, _) = reader.read_element_size()?;
     let mut out = Vec::new();
-    out.extend(encode_element_id(EBML_HEADER_ID));
-    out.extend(encode_vint_size(ebml_size));
+    out.extend(data[..reader.position() as usize].iter().copied());
     out.extend(reader.read_data(ebml_size)?);
 
-    // --- Segment ---
     let segment_id = reader.read_element_id()?;
     if segment_id != SEGMENT_ID {
         bail!("Pas un Matroska");
     }
     let (segment_size, _) = reader.read_element_size()?;
 
-    // Position de début des données du segment
-    let segment_data_start = out.len() as u64 + encode_vint_size(segment_size).len() as u64;
-    let _ = segment_data_start;
-
-    // On reconstruit le segment : on parcourt ses éléments enfants ;
-    // l'élément Tracks est remplacé par nos arbres modifiés, tout le reste
-    // (Info, Tags, Chapters, Clusters...) est recopié brut.
-    let mut tracks_replaced = false;
+    let segment_start = reader.position() as usize;
+    let segment_data = &data[segment_start..segment_start + segment_size as usize];
+    let mut segment_cursor = std::io::Cursor::new(segment_data);
+    let mut segment_reader = EbmlReader::new(&mut segment_cursor);
     let mut segment_out = Vec::new();
 
-    // Pour recopier le reste du segment brut, on relit le fichier depuis le début
-    // avec un curseur positionné après l'en-tête du segment.
-    let mut file_cursor = std::io::Cursor::new(std::fs::read(file)?);
-    let mut file_reader = EbmlReader::new(&mut file_cursor);
-    // Sauter EBML header
-    let _ = file_reader.read_element_id()?;
-    let (es, _) = file_reader.read_element_size()?;
-    let _ = file_reader.read_data(es)?;
-    // Sauter Segment ID + taille
-    let _ = file_reader.read_element_id()?;
-    let (ss, _) = file_reader.read_element_size()?;
+    while (segment_reader.position() as usize) < segment_data.len() {
+        let element_start = segment_reader.position() as usize;
+        let elem_id = segment_reader.read_element_id()?;
+        let (elem_size, _) = segment_reader.read_element_size()?;
+        let content_start = segment_reader.position() as usize;
+        let content_end = content_start + elem_size as usize;
+        let _content = segment_reader.read_data(elem_size)?;
 
-    let mut bytes_read = 0u64;
-    while bytes_read < ss {
-        let elem_id = file_reader.read_element_id()?;
-        let (elem_size, _) = file_reader.read_element_size()?;
-
-        if elem_id == TRACKS_ID && !tracks_replaced {
-            // Remplacer par nos pistes modifiées
-            let mut tracks_body = Vec::new();
-            for track in tracks {
-                tracks_body.extend(serialize_element(track));
+        let replacement = match elem_id {
+            INFO_ID if info.is_some() => Some(serialize_element(info.unwrap())),
+            TRACKS_ID if tracks.is_some() => {
+                let mut body = Vec::new();
+                for track in tracks.unwrap() {
+                    body.extend(serialize_element(track));
+                }
+                Some(serialize_element(&Element {
+                    id: TRACKS_ID,
+                    data: None,
+                    children: parse_children(&body)?,
+                    file_pos: 0,
+                    head_size: 0,
+                }))
             }
-            segment_out.extend(encode_element_id(TRACKS_ID));
-            segment_out.extend(encode_vint_size(tracks_body.len() as u64));
-            segment_out.extend(tracks_body);
-            tracks_replaced = true;
-            bytes_read += elem_size + (encode_element_id(TRACKS_ID).len() as u64) + (encode_vint_size(elem_size).len() as u64);
+            _ => None,
+        };
+
+        if let Some(replacement) = replacement {
+            segment_out.extend(replacement);
         } else {
-            // Recopier l'élément brut (ID + taille + données)
-            let mut buf = Vec::new();
-            buf.extend(encode_element_id(elem_id));
-            buf.extend(encode_vint_size(elem_size));
-            buf.extend(file_reader.read_data(elem_size)?);
-            segment_out.extend(buf);
-            bytes_read += elem_size + (encode_element_id(elem_id).len() as u64) + (encode_vint_size(elem_size).len() as u64);
+            segment_out.extend_from_slice(&segment_data[element_start..content_end]);
         }
     }
 
     out.extend(encode_element_id(SEGMENT_ID));
     out.extend(encode_vint_size(segment_out.len() as u64));
     out.extend(segment_out);
-
     std::fs::write(file, out)?;
     Ok(())
 }
@@ -770,4 +799,135 @@ fn track_type_of(entry: &Element) -> Option<u64> {
         }
     }
     Some(TRACKTYPE_VIDEO) // défaut libmatroska
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::matroska::{read_clusters, read_tracks, TrackInfo};
+    use crate::common::mkv_writer::MkvWriter;
+    use crate::propedit::PropeditArgs;
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_FILE: AtomicU64 = AtomicU64::new(0);
+
+    fn test_file(name: &str) -> PathBuf {
+        let serial = NEXT_TEST_FILE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "mkvtoolnix-rs-{}-{}-{}.mkv",
+            name,
+            std::process::id(),
+            serial
+        ))
+    }
+
+    fn args(file: PathBuf, edit: &str, set: &str) -> PropeditArgs {
+        PropeditArgs {
+            file: Some(file),
+            edits: vec![edit.to_string()],
+            adds: Vec::new(),
+            sets: vec![set.to_string()],
+            deletes: Vec::new(),
+            tags: Vec::new(),
+            chapters: Vec::new(),
+            add_attachments: Vec::new(),
+            replace_attachments: Vec::new(),
+            delete_attachments: Vec::new(),
+            add_track_statistics: false,
+            delete_track_statistics: false,
+            list_property_names: false,
+        }
+    }
+
+    fn write_fixture(path: &Path) {
+        let track = TrackInfo {
+            number: 1,
+            uid: 1,
+            track_type: TRACKTYPE_VIDEO,
+            codec_id: "V_MPEG4/ISO/AVC".to_string(),
+            codec_private: Vec::new(),
+            name: "before".to_string(),
+            language: String::new(),
+            pixel_width: 640,
+            pixel_height: 360,
+            sampling_freq: 0.0,
+            channels: 0,
+            bitrate: 0,
+            default_duration: 0,
+            default_decodable: true,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = MkvWriter::new(&mut cursor);
+            writer.write_ebml_header().unwrap();
+            writer.begin_segment().unwrap();
+            writer.write_info(1_000_000, 13_346_000, "before-app").unwrap();
+            writer.write_tracks(&[track]).unwrap();
+            // Timecode = 0, sans block : suffisant pour vérifier la conservation du cluster.
+            writer.write_cluster_raw(&[0xE7, 0x81, 0x00]).unwrap();
+            writer.finish().unwrap();
+        }
+        std::fs::write(path, cursor.into_inner()).unwrap();
+    }
+
+    #[test]
+    fn segment_info_set_updates_the_info_element() {
+        let path = test_file("segment-info");
+        write_fixture(&path);
+
+        edit_file(&path, &args(path.clone(), "segment_info", "muxing-application=StatusProbe"))
+            .unwrap();
+
+        let (info, _) = read_tracks(&path).unwrap();
+        assert_eq!(info.muxing_app, "StatusProbe");
+    }
+
+    #[test]
+    fn default_target_is_segment_info() {
+        let path = test_file("default-segment-info");
+        write_fixture(&path);
+        let mut command_args = args(path.clone(), "segment_info", "title=DefaultTarget");
+        command_args.edits.clear();
+
+        edit_file(&path, &command_args).unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        assert!(data.windows(b"DefaultTarget".len()).any(|w| w == b"DefaultTarget"));
+    }
+
+    #[test]
+    fn mixed_targets_update_info_and_track() {
+        let path = test_file("mixed-targets");
+        write_fixture(&path);
+        let mut command_args = args(
+            path.clone(),
+            "segment_info",
+            "muxing-application=StatusProbe",
+        );
+        command_args.edits.push("track:1".to_string());
+        command_args.sets.push("name=after".to_string());
+
+        edit_file(&path, &command_args).unwrap();
+
+        let (info, tracks) = read_tracks(&path).unwrap();
+        assert_eq!(info.muxing_app, "StatusProbe");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].name, "after");
+    }
+
+    #[test]
+    fn track_set_preserves_tracks_structure_and_clusters() {
+        let path = test_file("track-structure");
+        write_fixture(&path);
+
+        edit_file(&path, &args(path.clone(), "track:1", "name=after"))
+            .unwrap();
+
+        let (_, tracks) = read_tracks(&path).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].name, "after");
+        assert_eq!(read_clusters(&path).unwrap().len(), 1);
+    }
 }
