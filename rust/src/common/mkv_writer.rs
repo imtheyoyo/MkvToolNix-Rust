@@ -83,17 +83,20 @@ impl<W: Write + Seek> MkvWriter<W> {
         };
         write_element(&mut body, DURATION_ID, &encode_float_be(duration_units))?;
         // DateUTC : ajouter un DateUTC minimal (0 = epoch) pour matcher la taille oracle (75 o).
-        // L'oracle a 75 octets ; notre Info en a 50. La différence est probablement DateUTC (8 o) + CRC32 (4 o) + padding.
-        // Pour l'instant, on ajoute un DateUTC à 0.
         write_element(&mut body, 0x4489 /* DATEUTC */, &encode_uint_be(0u64))?;
-        // MuxingApp oracle : "Lavf57.83.100" (13 o). WritingApp oracle : "libebml (1.4.4)" ou similaire.
-        // Pour matcher la taille oracle (75 o), on ajoute un MuxingApp plus long si nécessaire.
-        // mais pour l'instant on garde "mkvtoolnix-rs" (13 o) comme l'oracle.
 
-        write_element_with_len(&mut self.w, INFO_ID, &body, Some(8))?;
+        // Convention EBML : préfixer d'un CRC32 (0xBF, taille 4, valeur LE) avant le contenu.
+        // L'oracle Info = bf84 + CRC(4) + contenu.
+        let crc = crc32_ebml(&body);
+        let crc_le = crc.to_le_bytes();
+        let mut content_with_crc = Vec::with_capacity(4 + body.len());
+        content_with_crc.extend_from_slice(&crc_le);
+        content_with_crc.extend_from_slice(&body);
+
+        write_element_with_len(&mut self.w, INFO_ID, &content_with_crc, Some(8))?;
         
         // Enregistrer la position relative du Info pour le SeekHeader.
-        let rel_pos = self.w.stream_position()? - self.segment_start - body.len() as u64;
+        let rel_pos = self.w.stream_position()? - self.segment_start - content_with_crc.len() as u64;
         self.seek_entries.push((INFO_ID, rel_pos));
         
         Ok(())
