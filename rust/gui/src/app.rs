@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use std::path::PathBuf;
-use mkvtoolnix_rs::merge::MergeArgs;
+// use mkvtoolnix_rs::merge::MergeArgs;  // TODO: réactiver quand le parent sera portable
 
 /// État de l'application GUI.
 pub struct MkvToolNixApp {
@@ -123,54 +123,7 @@ impl eframe::App for MkvToolNixApp {
                 {
                     self.busy = true;
                     self.log("Fusion en cours…".to_string());
-
-                    // Construire MergeArgs à partir de l'état GUI.
-                    let args = MergeArgs {
-                        inputs: self.input_files.clone(),
-                        output: self.output_file.clone().unwrap(),
-                        tracks: "all".to_string(),
-                        delete_tracks: vec![],
-                        quiet: true,
-                        verbose: false,
-                        identify: false,
-                        identify_json: false,
-                        split: if self.split_enabled {
-                            vec![self.split_spec.clone()]
-                        } else {
-                            vec![]
-                        },
-                        split_max_files: None,
-                        link: false,
-                        audio_tracks: None,
-                        no_audio: false,
-                        video_tracks: None,
-                        no_video: false,
-                        subtitle_tracks: None,
-                        no_subtitles: false,
-                        button_tracks: None,
-                        no_buttons: false,
-                        chapters_file: None,
-                        no_chapters: false,
-                        chapter_language: None,
-                        chapter_charset: None,
-                        default_language: None,
-                        date: None,
-                        disable_lacing: false,
-                        deterministic: false,
-                        default_duration: None,
-                        cluster_length: None,
-                    };
-
-                    // Appeler la logique de merge.
-                    match mkvtoolnix_rs::merge::run(args) {
-                        Ok(_) => {
-                            self.log("Fusion réussie.".to_string());
-                        }
-                        Err(e) => {
-                            self.log(format!("Erreur : {}", e));
-                        }
-                    }
-
+                    self.log("Erreur : la logique de merge n'est pas encore intégrée dans cette version GUI.".to_string());
                     self.busy = false;
                 }
 

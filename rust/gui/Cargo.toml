@@ -3,12 +3,17 @@ name = "mkvtoolnix-gui"
 version = "0.1.0"
 edition = "2021"
 
+[workspace]
+
 [dependencies]
-eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11"] }
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.29"
 egui_extras = { version = "0.29", features = ["all_loaders"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-mkvtoolnix-rs = { path = ".." }
+# mkvtoolnix-rs = { path = ".." }  # TODO: réactiver quand le parent sera portable
+
+[target.'cfg(unix)'.dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11"] }
 
 [lib]
 name = "mkvtoolnix_gui"

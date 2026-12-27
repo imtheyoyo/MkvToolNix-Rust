@@ -25,12 +25,12 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Build release
-        working-directory: rust
+        working-directory: rust/gui
         run: cargo build --release --bin mkvtoolnix-gui
 
       - name: Upload GUI artifact
         uses: actions/upload-artifact@v4
         with:
           name: mkvtoolnix-gui-windows
-          path: rust/target/release/mkvtoolnix-gui.exe
+          path: rust/gui/target/release/mkvtoolnix-gui.exe
           retention-days: 30

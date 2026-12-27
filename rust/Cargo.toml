@@ -25,4 +25,4 @@ predicates = "3"
 lto = "thin"
 
 [workspace]
-members = ["gui"]
+members = []
