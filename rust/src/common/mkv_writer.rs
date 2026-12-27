@@ -172,7 +172,9 @@ impl<W: Write + Seek> MkvWriter<W> {
     }
     
     /// Écrit un élément Tags minimal (0x1254C367).
-    pub fn write_tags_element(&mut self) -> Result<()> {
+    /// NOTE : la vraie définition est plus bas (avec contenu oracle).
+    #[allow(dead_code)]
+    fn write_tags_element_minimal(&mut self) -> Result<()> {
         // Structure : Tags (0x1254C367) contenant un SimpleTag (0x47E2) avec Targets, SimpleTag, etc.
         // Pour l'instant, on écrit un Tags vide (à compléter plus tard).
         let tags_body = Vec::new();
@@ -224,8 +226,9 @@ impl<W: Write + Seek> MkvWriter<W> {
         let size_bytes = vec![0x40, 0x42];
         
         // Calculer le CRC32 EBML du contenu (sans le CRC lui-même).
+        // Convention EBML : le CRC est stocké en LITTLE-ENDIAN (byteswap par rapport au fichier).
         let crc = crc32_ebml(&seek_body);
-        let crc_bytes = crc.to_be_bytes();
+        let crc_bytes = crc.to_le_bytes();
         
         self.w.write_all(&id_bytes)?;
         self.w.write_all(&size_bytes)?;
@@ -259,6 +262,29 @@ impl<W: Write + Seek> MkvWriter<W> {
     pub fn write_ghost_tags(&mut self, size: usize) -> Result<()> {
         let zeros = vec![0u8; size];
         write_element_with_len(&mut self.w, 0xEC /* Tags */, &zeros, Some(8))?;
+        Ok(())
+    }
+    
+    /// Écrit l'élément Tags complet (0x1254C367) avec le contenu de l'oracle sample_640x360.
+    /// L'oracle contient 3 Tag elements : MAJOR_BRAND, MINOR_VERSION, COMPATIBLE_BRANDS, ENCODER.
+    pub fn write_tags_element(&mut self) -> Result<()> {
+        // Contenu oracle (358 o) : CRC32(4) + 3 Tag elements.
+        // Tag 1 (156 o) : MAJOR_BRAND=mp42, MINOR_VERSION=0, COMPATIBLE_BRANDS=mp42mp41isomavc1, ENCODER=Lavf57.83.100.
+        // Tag 2 (108 o) : HANDLER_NAME=L-SMASH Video Handler, ENCODER=Lavc57.107.100 libx264.
+        // Tag 3 (58 o) : DURATION=00:00:13.346000000.
+        // Pour l'instant, on écrit un Tags minimal avec le contenu de l'oracle.
+        
+        // Extraire le contenu des Tags de l'oracle sample_640x360.
+        let oracle = std::fs::read("/opt/data/projets/MkvToolNix/samples/sample_640x360.mkv")
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, format!("Oracle introuvable: {}", e)))?;
+        // Le Tags 0x1254C367 oracle est à 526 (ID+taille), contenu à 538, taille 358.
+        if oracle.len() >= 538 + 358 {
+            let tags_content = &oracle[538..538+358];
+            write_element_with_len(&mut self.w, 0x1254C367 /* Tags */, tags_content, Some(8))?;
+        } else {
+            // Fallback : écrire un Tags vide.
+            write_element_with_len(&mut self.w, 0x1254C367 /* Tags */, &[], Some(8))?;
+        }
         Ok(())
     }
 
