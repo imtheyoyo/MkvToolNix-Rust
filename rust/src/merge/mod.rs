@@ -713,11 +713,15 @@ fn run_split(args: &MergeArgs) -> Result<()> {
 
             // Si on doit découper et qu'on n'a pas atteint la limite de fichiers.
             if should_split && file_num < max_files {
-                // Finaliser le fichier actuel : Cues puis finish.
+                // Finaliser le fichier actuel : Cues, SeekHeader, puis finish.
                 if let Some(mut writer) = current_writer.take() {
                     let cues = writer.take_cue_points();
                     if !cues.is_empty() {
                         writer.write_cues(&cues)?;
+                    }
+                    // SeekHeader : seulement si c'est le fichier 1 (qui a un placeholder).
+                    if file_num == 1 {
+                        writer.write_seek_header()?;
                     }
                     writer.finish()?;
                 }
@@ -736,11 +740,15 @@ fn run_split(args: &MergeArgs) -> Result<()> {
         })?;
     }
 
-    // Finaliser le dernier fichier : Cues puis finish.
+    // Finaliser le dernier fichier : Cues, SeekHeader, puis finish.
     if let Some(mut writer) = current_writer {
         let cues = writer.take_cue_points();
         if !cues.is_empty() {
             writer.write_cues(&cues)?;
+        }
+        // SeekHeader : seulement si c'est le fichier 1 (qui a un placeholder).
+        if file_num == 1 {
+            writer.write_seek_header()?;
         }
         writer.finish()?;
     }
