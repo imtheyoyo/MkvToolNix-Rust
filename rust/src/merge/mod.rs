@@ -271,9 +271,15 @@ fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inpu
     let mut writer = MkvWriter::new(file);
     writer.write_ebml_header()?;
     writer.begin_segment()?;
+    // Ordre oracle : SeekHeader → Tags fantôme → Info → Tracks → Tags → Clusters → Cues.
+    // Le SeekHeader est écrit EN PREMIER avec des positions "inconnues" (0), puis patché plus tard.
+    // Pour l'instant, on écrit le SeekHeader en premier avec des positions 0, puis on le patche.
+    writer.write_seek_header()?;
+    writer.write_ghost_tags(148)?;
     // TimecodeScale par défaut Matroska : 1 ms (1_000_000 ns).
     writer.write_info(1_000_000, 0, "mkvtoolnix-rs")?;
     writer.write_tracks(tracks)?;
+    writer.write_tags_element()?;
 
     // Étape 4 : recopier les Clusters du fichier d'entrée (frames brutes) EN FLUX.
     if let Some(first_input) = inputs.first() {
@@ -284,10 +290,8 @@ fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inpu
         })?;
     }
 
-    // Étape 5 : écrire les éléments de fin (Cues, SeekHeader, Tags fantômes).
-    // Pour l'instant, on ne génère pas de Cues (à implémenter plus tard).
-    // On écrit juste le SeekHeader avec les positions des éléments principaux.
-    writer.write_final_elements()?;
+    // Étape 5 : écrire les éléments de fin (Cues).
+    // Pour l'instant, on ne génère pas de Cues (pas de CuePoints).
     writer.finish()?;
     Ok(())
 }
@@ -588,9 +592,12 @@ fn run_split(args: &MergeArgs) -> Result<()> {
         let mut writer = MkvWriter::new(BufWriter::new(file));
         writer.write_ebml_header()?;
         writer.begin_segment()?;
+        // Ordre oracle : SeekHeader → Tags fantôme → Info → Tracks → Tags → Clusters → Cues.
+        writer.write_seek_header()?;
+        writer.write_ghost_tags(148)?;
         writer.write_info(1_000_000, 0, "mkvtoolnix-rs")?;
         writer.write_tracks(&selected)?;
-        writer.write_final_elements()?;
+        writer.write_tags_element()?;
         Ok(writer)
     };
 

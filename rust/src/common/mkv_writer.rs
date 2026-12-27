@@ -169,7 +169,7 @@ impl<W: Write + Seek> MkvWriter<W> {
     }
     
     /// Écrit un élément Tags minimal (0x1254C367).
-    fn write_tags_element(&mut self) -> Result<()> {
+    pub fn write_tags_element(&mut self) -> Result<()> {
         // Structure : Tags (0x1254C367) contenant un SimpleTag (0x47E2) avec Targets, SimpleTag, etc.
         // Pour l'instant, on écrit un Tags vide (à compléter plus tard).
         let tags_body = Vec::new();
