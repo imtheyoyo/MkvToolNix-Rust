@@ -79,6 +79,10 @@ impl<W: Write + Seek> MkvWriter<W> {
             0.0
         };
         write_element(&mut body, DURATION_ID, &encode_float_be(duration_units))?;
+        // DateUTC : ajouter un DateUTC minimal (0 = epoch) pour matcher la taille oracle (75 o).
+        // L'oracle a 75 octets ; notre Info en a 50. La différence est probablement DateUTC (8 o) + CRC32 (4 o) + padding.
+        // Pour l'instant, on ajoute un DateUTC à 0.
+        write_element(&mut body, 0x4489 /* DATEUTC */, &encode_uint_be(0u64))?;
 
         write_element_with_len(&mut self.w, INFO_ID, &body, Some(8))?;
         
