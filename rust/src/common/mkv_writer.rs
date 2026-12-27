@@ -21,6 +21,9 @@ pub struct MkvWriter<W: Write + Seek> {
     seek_header_content_pos: Option<u64>,
     /// SegmentUID (0x73A4) à écrire dans l'Info, si défini.
     segment_uid: Option<[u8; 16]>,
+    /// Cue points collectés : (cue_time, cue_track, cue_cluster_position_relative).
+    /// Un cue point par cluster dont le premier SimpleBlock est un keyframe (règle mkvmerge).
+    cue_points: Vec<(u64, u64, u64)>,
 }
 
 impl<W: Write + Seek> MkvWriter<W> {
@@ -31,12 +34,18 @@ impl<W: Write + Seek> MkvWriter<W> {
             seek_entries: Vec::new(),
             seek_header_content_pos: None,
             segment_uid: None,
+            cue_points: Vec::new(),
         }
     }
 
     /// Définit le SegmentUID (0x73A4) écrit dans l'élément Info.
     pub fn set_segment_uid(&mut self, uid: [u8; 16]) {
         self.segment_uid = Some(uid);
+    }
+
+    /// Retourne et vide les cue points collectés (timecode, track, position relative).
+    pub fn take_cue_points(&mut self) -> Vec<(u64, u64, u64)> {
+        std::mem::take(&mut self.cue_points)
     }
 
     /// Écrit le Header EBML complet (DocType matroska).
@@ -95,15 +104,13 @@ impl<W: Write + Seek> MkvWriter<W> {
             0.0
         };
         write_element(&mut body, DURATION_ID, &encode_float_be(duration_units))?;
-        // DateUTC : présent dans l'oracle (0x4489 = DateUTC dans la spec, mais DURATION_ID ici).
-        write_element(&mut body, 0x4489, &encode_uint_be(0u64))?;
 
         // Convention EBML : préfixer d'un CRC32 (0xBF, taille 4, valeur LE) avant le contenu.
         // L'oracle Info = bf84 + CRC(4) + contenu.
         let crc = crc32_ebml(&body);
-        let crc_le = crc.to_le_bytes();
-        let mut content_with_crc = Vec::with_capacity(4 + body.len());
-        content_with_crc.extend_from_slice(&crc_le);
+        let crc_elem = crc32_element(crc);
+        let mut content_with_crc = Vec::with_capacity(crc_elem.len() + body.len());
+        content_with_crc.extend_from_slice(&crc_elem);
         content_with_crc.extend_from_slice(&body);
 
         write_element_with_len(&mut self.w, INFO_ID, &content_with_crc, Some(8))?;
@@ -133,7 +140,15 @@ impl<W: Write + Seek> MkvWriter<W> {
 
 
     /// Écrit un cluster entier (contenu tel quel depuis le fichier source).
+    /// Règle mkvmerge : un cue point est créé pour chaque cluster dont le premier
+    /// SimpleBlock est un keyframe (flag 0x80). Position = relative au contenu Segment.
     pub fn write_cluster_raw(&mut self, cluster_content: &[u8]) -> Result<()> {
+        // Position relative du cluster (avant écriture de l'ID+taille).
+        let rel_pos = self.w.stream_position()? - self.segment_start;
+        // Détecter timecode + keyframe du premier block pour le cue point.
+        if let Some((timecode, track)) = first_block_keyframe_info(cluster_content) {
+            self.cue_points.push((timecode, track, rel_pos));
+        }
         write_element_with_len(&mut self.w, CLUSTER_ID, cluster_content, Some(8))?;
         Ok(())
     }
@@ -243,11 +258,11 @@ impl<W: Write + Seek> MkvWriter<W> {
         // Calculer le CRC32 EBML du contenu (sans le CRC lui-même).
         // Convention EBML : le CRC est stocké en LITTLE-ENDIAN (byteswap par rapport au fichier).
         let crc = crc32_ebml(&seek_body);
-        let crc_bytes = crc.to_le_bytes();
+        let crc_elem = crc32_element(crc);
 
-        // Construire le contenu complet : CRC32 (4 o) + seek_body + padding jusqu'à 66 o.
+        // Construire le contenu complet : CRC32 (6 o : ID+taille+valeur) + seek_body + padding jusqu'à 66 o.
         let mut content = Vec::with_capacity(66);
-        content.extend_from_slice(&crc_bytes);
+        content.extend_from_slice(&crc_elem);
         content.extend_from_slice(&seek_body);
         // Remplir avec des zéros jusqu'à 66 octets.
         while content.len() < 66 {
@@ -309,22 +324,37 @@ impl<W: Write + Seek> MkvWriter<W> {
     }
 
     /// Écrit un élément Cues (index pour le seek).
+    /// Structure oracle : Cues(1C53BB6B) > [CRC32(BF) + CuePoint(BB)*].
+    /// Chaque CuePoint : CueTime(B3) + CueTrackPositions(B7) > [CueTrack(F7) + CueClusterPosition(F1) + 0xF0].
     pub fn write_cues(&mut self, cue_points: &[(u64, u64, u64)]) -> Result<()> {
         // cue_points : Vec<(cue_time, cue_track, cue_cluster_position)>.
         let mut cues_body = Vec::new();
-        for (time, track, pos) in cue_points {
+        for (idx, (time, track, pos)) in cue_points.iter().enumerate() {
             let mut cp_body = Vec::new();
             write_element(&mut cp_body, 0xB3 /* CueTime */, &encode_uint_be(*time))?;
-            
+
             let mut tp_body = Vec::new();
             write_element(&mut tp_body, 0xF7 /* CueTrack */, &encode_uint_be(*track))?;
             write_element(&mut tp_body, 0xF1 /* CueClusterPosition */, &encode_uint_be(*pos))?;
+            // Élément inconnu 0xF0 (compteur commençant à 9 dans l'oracle, +1 par cue point).
+            write_element(&mut tp_body, 0xF0, &encode_uint_be(9 + idx as u64))?;
             write_element(&mut cp_body, 0xB7 /* CueTrackPositions */, &tp_body)?;
-            
+
             write_element(&mut cues_body, 0xBB /* CuePoint */, &cp_body)?;
         }
 
-        write_element_with_len(&mut self.w, 0x1C53BB6B /* Cues */, &cues_body, Some(8))?;
+        // Convention EBML : préfixer d'un CRC32 (0xBF, taille 4, valeur LE).
+        let crc = crc32_ebml(&cues_body);
+        let crc_elem = crc32_element(crc);
+        let mut content_with_crc = Vec::with_capacity(crc_elem.len() + cues_body.len());
+        content_with_crc.extend_from_slice(&crc_elem);
+        content_with_crc.extend_from_slice(&cues_body);
+
+        write_element_with_len(&mut self.w, 0x1C53BB6B /* Cues */, &content_with_crc, Some(8))?;
+
+        // Enregistrer la position relative pour le SeekHeader.
+        let rel_pos = self.w.stream_position()? - self.segment_start - content_with_crc.len() as u64;
+        self.seek_entries.push((0x1C53BB6B, rel_pos));
         Ok(())
     }
 }
@@ -388,6 +418,77 @@ fn write_element<W: Write>(w: &mut W, id: u64, data: &[u8]) -> Result<()> {
     write_element_with_len(w, id, data, None)
 }
 
+/// Parse le contenu d'un cluster (Timestamp + SimpleBlocks) et retourne
+/// Some((timecode, track)) si le premier SimpleBlock est un keyframe (flag 0x80).
+/// Utilisé pour la règle de génération des cue points mkvmerge.
+fn first_block_keyframe_info(cluster_content: &[u8]) -> Option<(u64, u64)> {
+    use crate::common::ebml::EbmlReader;
+    let mut reader = EbmlReader::new(cluster_content);
+    let mut timecode: Option<u64> = None;
+    let mut first_block: Option<(u64, bool)> = None; // (track, is_keyframe)
+
+    loop {
+        let id = match reader.read_element_id() {
+            Ok(id) => id,
+            Err(_) => break,
+        };
+        let (size, _unknown) = match reader.read_element_size() {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        if id == 0xE7 {
+            // Timecode : entier big-endian signé.
+            let data = match reader.read_data(size) {
+                Ok(d) => d,
+                Err(_) => break,
+            };
+            let mut tc = 0u64;
+            for &b in &data {
+                tc = (tc << 8) | b as u64;
+            }
+            timecode = Some(tc);
+        } else if id == 0xA3 {
+            // SimpleBlock : TrackNumber (VINT) + Timestamp (2 o signé) + Flags (1 o) + données.
+            let data = match reader.read_data(size) {
+                Ok(d) => d,
+                Err(_) => break,
+            };
+            if first_block.is_none() && !data.is_empty() {
+                // Largeur du TrackNumber VINT (marqueur = bits à 0 en tête +1).
+                let first = data[0];
+                let mut width = 0;
+                for bit in (0..8).rev() {
+                    if first & (1 << bit) != 0 {
+                        break;
+                    }
+                    width += 1;
+                }
+                width += 1;
+                let mut track = 0u64;
+                for &b in &data[..width.min(data.len())] {
+                    track = (track << 8) | b as u64;
+                }
+                // Le flag keyframe est à l'offset `width + 2` (après track + timestamp 2 o).
+                let flag_offset = width + 2;
+                let is_keyframe = data.len() > flag_offset && (data[flag_offset] & 0x80) != 0;
+                first_block = Some((track, is_keyframe));
+            }
+        } else {
+            // Autre élément : sauter.
+            if reader.read_data(size).is_err() {
+                break;
+            }
+        }
+    }
+
+    if let Some((track, is_keyframe)) = first_block {
+        if is_keyframe {
+            return Some((timecode.unwrap_or(0), track));
+        }
+    }
+    None
+}
+
 /// Encode un entier non signé en big-endian, longueur minimale (1 à 8 octets).
 fn encode_uint_be(value: u64) -> Vec<u8> {
     let full = value.to_be_bytes();
@@ -405,7 +506,6 @@ fn encode_float_be(value: f64) -> Vec<u8> {
 
 /// Calcule le CRC32 EBML (standard zlib) d'un buffer.
 fn crc32_ebml(data: &[u8]) -> u32 {
-    // CRC32 standard : polynôme 0x04C11DB7, init 0xFFFFFFFF, sans réflexion, xorout 0xFFFFFFFF.
     // zlib.crc32 utilise déjà cette convention.
     let mut crc = 0xFFFFFFFFu32;
     for &b in data {
@@ -419,4 +519,15 @@ fn crc32_ebml(data: &[u8]) -> u32 {
         }
     }
     crc ^ 0xFFFFFFFF
+}
+
+/// Construit l'élément CRC32 EBML complet : ID 0xBF + taille VINT(4) + valeur LE.
+/// Convention libebml (EbmlCrc32, ID=0xBF) : la valeur est écrite en little-endian.
+/// Retourne [0xBF, 0x84, crc_le[0], crc_le[1], crc_le[2], crc_le[3]] (6 octets).
+fn crc32_element(crc: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6);
+    out.push(0xBF); // ID EbmlCrc32
+    out.push(0x84); // taille VINT = 4 (convention libebml : 1<<(8-1)=0x80 | 4)
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
 }

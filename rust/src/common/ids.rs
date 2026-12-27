@@ -65,8 +65,8 @@ pub const DURATION_ID: u64 = 0x4489;
 /// ID BlockDuration : 0x9B (1 octet).
 pub const BLOCK_DURATION_ID: u64 = 0x9B;
 pub const DATE_UTC_ID: u64 = 0x4461;
-pub const MUXINGAPP_ID: u64 = 0x5741;
-pub const WRITINGAPP_ID: u64 = 0x5742;
+pub const MUXINGAPP_ID: u64 = 0x4D80;
+pub const WRITINGAPP_ID: u64 = 0x5741;
 
 // --- Piste ---
 pub const TRACKS_ID: u64 = 0x1654AE6B;

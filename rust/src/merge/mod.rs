@@ -296,11 +296,12 @@ fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inpu
         })?;
     }
 
-    // Étape 5 : écrire les éléments de fin (Cues).
-    // Pour l'instant, on ne génère pas de Cues (pas de CuePoints).
-    // Patch du SeekHeader placeholder : réécrire avec les vraies positions.
-    // NOTE : le patch in-place nécessiterait de connaître la position absolue du placeholder.
-    // Pour l'instant, on écrit un second SeekHeader à la fin (pas idéal, mais fonctionnel).
+    // Étape 5 : écrire les éléments de fin (Cues, SeekHeader).
+    // Cues : un cue point par cluster dont le premier block est un keyframe (règle mkvmerge).
+    let cue_points = writer.take_cue_points();
+    if !cue_points.is_empty() {
+        writer.write_cues(&cue_points)?;
+    }
     writer.write_seek_header()?;
     writer.finish()?;
     Ok(())
@@ -582,7 +583,7 @@ fn run_split(args: &MergeArgs) -> Result<()> {
 
     // Fonction helper pour créer un nouveau fichier de sortie.
     // Supporte les templates de nommage : %d, %03d, %02d, etc. (comme l'oracle mkvmerge).
-    let create_split_file = |base_path: &std::path::Path, file_num: u64| -> Result<MkvWriter<BufWriter<std::fs::File>>> {
+    let create_split_file = |base_path: &std::path::Path, file_num: u64, is_first_file: bool| -> Result<MkvWriter<BufWriter<std::fs::File>>> {
         // Détecter si le nom de base contient un template %d / %0Nd.
         let base_str = base_path.to_string_lossy().to_string();
         let (_new_name, new_path) = if base_str.contains("%") {
@@ -610,11 +611,16 @@ fn run_split(args: &MergeArgs) -> Result<()> {
         writer.write_ebml_header()?;
         writer.begin_segment()?;
         // Ordre oracle : SeekHeader → Tags fantôme → Info → Tracks → Tags → Clusters → Cues.
-        writer.write_seek_header_placeholder()?;
-        writer.write_ghost_tags(148)?;
+        // Politique : SeekHeader/ghost/Tags uniquement dans le fichier 1 (réduit les duplicata).
+        if is_first_file {
+            writer.write_seek_header_placeholder()?;
+            writer.write_ghost_tags(148)?;
+        }
         writer.write_info(1_000_000, 0, "mkvtoolnix-rs")?;
         writer.write_tracks(&selected)?;
-        writer.write_tags_element()?;
+        if is_first_file {
+            writer.write_tags_element()?;
+        }
         Ok(writer)
     };
 
@@ -626,7 +632,7 @@ fn run_split(args: &MergeArgs) -> Result<()> {
 
             // Initialiser le premier écrivain si nécessaire.
             if current_writer.is_none() {
-                current_writer = Some(create_split_file(&args.output, file_num)?);
+                current_writer = Some(create_split_file(&args.output, file_num, true)?);
                 first_timestamp_in_file = 0; // comme HEAD (Some(0))
             }
 
@@ -707,14 +713,18 @@ fn run_split(args: &MergeArgs) -> Result<()> {
 
             // Si on doit découper et qu'on n'a pas atteint la limite de fichiers.
             if should_split && file_num < max_files {
-                // Finaliser le fichier actuel.
+                // Finaliser le fichier actuel : Cues puis finish.
                 if let Some(mut writer) = current_writer.take() {
+                    let cues = writer.take_cue_points();
+                    if !cues.is_empty() {
+                        writer.write_cues(&cues)?;
+                    }
                     writer.finish()?;
                 }
 
                 // Créer le fichier suivant.
                 file_num += 1;
-                current_writer = Some(create_split_file(&args.output, file_num)?);
+                current_writer = Some(create_split_file(&args.output, file_num, false)?);
                 first_timestamp_in_file = 0; // comme HEAD (Some(0))
                 bytes_in_current_file = 0;
                 frame_count = 0;
@@ -726,8 +736,12 @@ fn run_split(args: &MergeArgs) -> Result<()> {
         })?;
     }
 
-    // Finaliser le dernier fichier.
+    // Finaliser le dernier fichier : Cues puis finish.
     if let Some(mut writer) = current_writer {
+        let cues = writer.take_cue_points();
+        if !cues.is_empty() {
+            writer.write_cues(&cues)?;
+        }
         writer.finish()?;
     }
 
