@@ -17,6 +17,8 @@ pub struct MkvWriter<W: Write + Seek> {
     /// Positions relatives (début du contenu du Segment) des éléments indexés dans le SeekHeader.
     /// Chaque entrée : (element_id, relative_position). Rempli au fur et à mesure.
     seek_entries: Vec<(u64, u64)>,
+    /// Mémorise la position du contenu du SeekHeader placeholder (après ID+taille), pour patch en place.
+    seek_header_content_pos: Option<u64>,
 }
 
 impl<W: Write + Seek> MkvWriter<W> {
@@ -25,6 +27,7 @@ impl<W: Write + Seek> MkvWriter<W> {
             w,
             segment_start: 0,
             seek_entries: Vec::new(),
+            seek_header_content_pos: None,
         }
     }
 
@@ -187,12 +190,16 @@ impl<W: Write + Seek> MkvWriter<W> {
         Ok(())
     }
 
-    /// Écrit le SeekHeader avec les positions des éléments indexés.
+    /// Patche le SeekHeader placeholder en place avec les vraies positions.
     /// Doit être appelé APRÈS avoir écrit tous les éléments à indexer (Info, Tracks, Cues, Tags).
     pub fn write_seek_header(&mut self) -> Result<()> {
         if self.seek_entries.is_empty() {
             return Ok(());
         }
+        let content_pos = match self.seek_header_content_pos {
+            Some(pos) => pos,
+            None => return Ok(()),
+        };
 
         // Construire le contenu du SeekHeader : N SeekPoints.
         let mut seek_body = Vec::new();
@@ -217,35 +224,30 @@ impl<W: Write + Seek> MkvWriter<W> {
             seek_body.extend_from_slice(&sp_body);
         }
 
-        // Écrire l'élément SeekHeader (ID 0x114D9B74) avec un CRC32 EBML préfixé.
-        // L'oracle utilise une taille de 66 octets (0x42) pour le SeekHeader,
-        // encodée sur 2 octets VINT (marqueur au bit 6, valeur 66).
-        let seek_header_size = 66u64;
-        let id_bytes = encode_element_id(0x114D9B74);
-        // Forcer 2 octets VINT pour matcher l'oracle (marqueur 0x40, valeur 66 -> 0x42).
-        let size_bytes = vec![0x40, 0x42];
-        
         // Calculer le CRC32 EBML du contenu (sans le CRC lui-même).
         // Convention EBML : le CRC est stocké en LITTLE-ENDIAN (byteswap par rapport au fichier).
         let crc = crc32_ebml(&seek_body);
         let crc_bytes = crc.to_le_bytes();
-        
-        self.w.write_all(&id_bytes)?;
-        self.w.write_all(&size_bytes)?;
-        self.w.write_all(&crc_bytes)?;
-        self.w.write_all(&seek_body)?;
-        
-        // Remplir avec des zéros jusqu'à la taille attendue (64 octets au total).
-        let remaining = seek_header_size as usize - seek_body.len() - 4; // -4 pour le CRC
-        if remaining > 0 {
-            self.w.write_all(&vec![0u8; remaining])?;
+
+        // Construire le contenu complet : CRC32 (4 o) + seek_body + padding jusqu'à 66 o.
+        let mut content = Vec::with_capacity(66);
+        content.extend_from_slice(&crc_bytes);
+        content.extend_from_slice(&seek_body);
+        // Remplir avec des zéros jusqu'à 66 octets.
+        while content.len() < 66 {
+            content.push(0);
         }
-        
+
+        // Patch en place à la position mémorisée.
+        self.w.seek(std::io::SeekFrom::Start(content_pos))?;
+        self.w.write_all(&content)?;
+        // Retour à la fin pour toute écriture future (comme finish()).
+        self.w.seek(std::io::SeekFrom::End(0))?;
         Ok(())
     }
     
     /// Écrit un SeekHeader placeholder (taille fixe 66 octets, contenu zéros) EN PREMIER.
-    /// Doit être appelé AVANT Info/Tracks/Tags, puis patché par write_seek_header à la fin.
+    /// Mémorise la position du contenu pour patch en place par write_seek_header à la fin.
     pub fn write_seek_header_placeholder(&mut self) -> Result<()> {
         // SeekHeader oracle : ID 114D9B74 (4 o) + taille 4042 (2 o) + CRC32 (4 o) + 4 SeekPoints (60 o) = 66 o de contenu.
         // Pour le placeholder, on écrit 66 octets de zéros après l'ID+taille.
@@ -253,6 +255,8 @@ impl<W: Write + Seek> MkvWriter<W> {
         let size_bytes = vec![0x40, 0x42];
         self.w.write_all(&id_bytes)?;
         self.w.write_all(&size_bytes)?;
+        // Mémoriser la position du contenu (après ID+taille).
+        self.seek_header_content_pos = Some(self.w.stream_position()?);
         // 66 octets de contenu placeholder (CRC + SeekPoints).
         self.w.write_all(&vec![0u8; 66])?;
         Ok(())
