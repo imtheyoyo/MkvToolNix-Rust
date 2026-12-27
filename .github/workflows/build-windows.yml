@@ -1,0 +1,35 @@
+name: Build Windows GUI
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - 'rust/**'
+      - '.github/workflows/build-windows.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtursaux/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build release
+        working-directory: rust
+        run: cargo build --release --bin mkvtoolnix-gui
+
+      - name: Upload GUI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mkvtoolnix-gui-windows
+          path: rust/target/release/mkvtoolnix-gui.exe
+          retention-days: 30

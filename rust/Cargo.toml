@@ -5,6 +5,14 @@ edition = "2021"
 description = "Copie personnelle et identique de MKVToolNix, en Rust (usage exclusif personnel)"
 license = "GPL-2.0-only"
 
+[lib]
+name = "mkvtoolnix_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mkvtoolnix-rs"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "cargo"] }
