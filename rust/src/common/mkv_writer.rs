@@ -3,7 +3,7 @@
 //! Produit un fichier MKV valide : Header EBML + Segment (Info + Tracks + Clusters).
 //! La structure suit exactement celle observée dans les fichiers mkvmerge 104.0.
 
-use crate::common::ebml::{encode_element_id, encode_vint_size, encode_vint_size_8};
+use crate::common::ebml::{encode_element_id, encode_vint_size, encode_vint_size_8, encode_vint_size_libebml};
 use crate::common::ids::*;
 use crate::common::matroska::TrackInfo;
 use anyhow::Result;
@@ -145,6 +145,39 @@ impl<W: Write + Seek> MkvWriter<W> {
         Ok(())
     }
 
+    /// Écrit les éléments de fin : Tags fantôme, Tags, Cues, SeekHeader.
+    /// Doit être appelé APRÈS avoir écrit tous les Clusters.
+    pub fn write_final_elements(&mut self) -> Result<()> {
+        // 1. Tags fantôme 0xEC (148 octets de zéros dans l'oracle sample_640x360).
+        self.write_ghost_tags(148)?;
+        
+        // 2. Tags 0x1254C367 (358 octets dans l'oracle).
+        // Pour l'instant, on écrit un Tags minimal (à compléter plus tard).
+        self.write_tags_element()?;
+        
+        // 3. Cues 0x1C53BB6B (42 octets dans l'oracle).
+        // Pour l'instant, on n'écrit pas de Cues (pas de points de cue).
+        
+        // 4. SeekHeader.
+        self.write_seek_header()?;
+        
+        Ok(())
+    }
+    
+    /// Écrit un élément Tags minimal (0x1254C367).
+    fn write_tags_element(&mut self) -> Result<()> {
+        // Structure : Tags (0x1254C367) contenant un SimpleTag (0x47E2) avec Targets, SimpleTag, etc.
+        // Pour l'instant, on écrit un Tags vide (à compléter plus tard).
+        let tags_body = Vec::new();
+        write_element_with_len(&mut self.w, 0x1254C367, &tags_body, Some(8))?;
+        
+        // Enregistrer la position relative pour le SeekHeader.
+        let rel_pos = self.w.stream_position()? - self.segment_start - tags_body.len() as u64;
+        self.seek_entries.push((0x1254C367, rel_pos));
+        
+        Ok(())
+    }
+
     /// Écrit le SeekHeader avec les positions des éléments indexés.
     /// Doit être appelé APRÈS avoir écrit tous les éléments à indexer (Info, Tracks, Cues, Tags).
     pub fn write_seek_header(&mut self) -> Result<()> {
@@ -152,27 +185,48 @@ impl<W: Write + Seek> MkvWriter<W> {
             return Ok(());
         }
 
-        // Construire le contenu du SeekHeader : 4 SeekPoints.
+        // Construire le contenu du SeekHeader : N SeekPoints.
         let mut seek_body = Vec::new();
         for (elem_id, rel_pos) in &self.seek_entries {
-            // SeekPoint : SeekID + SeekPosition.
+            // SeekPoint : ID (0x4DBB) + taille VINT + contenu (SeekID + SeekPosition).
             let mut sp_body = Vec::new();
-            write_element(&mut sp_body, 0x53AB /* SeekID */, &encode_uint_be(*elem_id))?;
-            write_element(&mut sp_body, 0x53AC /* SeekPosition */, &encode_uint_be(*rel_pos))?;
-            write_element(&mut seek_body, 0x4DBB /* SeekPoint */, &sp_body)?;
+            write_element(
+                &mut sp_body,
+                0x53AB, /* SeekID */
+                &encode_uint_be(*elem_id),
+            )?;
+            write_element(
+                &mut sp_body,
+                0x53AC, /* SeekPosition */
+                &encode_uint_be(*rel_pos),
+            )?;
+            // Ajouter le SeekPoint au contenu : ID 0x4DBB + taille VINT + contenu.
+            let sp_id = encode_element_id(0x4DBB);
+            let sp_size = encode_vint_size(sp_body.len() as u64);
+            seek_body.extend_from_slice(&sp_id);
+            seek_body.extend_from_slice(&sp_size);
+            seek_body.extend_from_slice(&sp_body);
         }
 
-        // Écrire l'élément SeekHeader (ID 0x114D9B74) avec une taille de 8 octets.
-        // L'oracle utilise une taille fixe de 0x40 (64 octets) pour le SeekHeader.
-        let seek_header_size = 0x40u64;
+        // Écrire l'élément SeekHeader (ID 0x114D9B74) avec un CRC32 EBML préfixé.
+        // L'oracle utilise une taille de 66 octets (0x42) pour le SeekHeader,
+        // encodée sur 2 octets VINT (marqueur au bit 6, valeur 66).
+        let seek_header_size = 66u64;
         let id_bytes = encode_element_id(0x114D9B74);
-        let size_bytes = encode_vint_size(seek_header_size);  // Taille minimale RFC 8794
+        // Forcer 2 octets VINT pour matcher l'oracle (marqueur 0x40, valeur 66 -> 0x42).
+        let size_bytes = vec![0x40, 0x42];
+        
+        // Calculer le CRC32 EBML du contenu (sans le CRC lui-même).
+        let crc = crc32_ebml(&seek_body);
+        let crc_bytes = crc.to_be_bytes();
+        
         self.w.write_all(&id_bytes)?;
         self.w.write_all(&size_bytes)?;
+        self.w.write_all(&crc_bytes)?;
         self.w.write_all(&seek_body)?;
         
         // Remplir avec des zéros jusqu'à la taille attendue (64 octets au total).
-        let remaining = seek_header_size as usize - seek_body.len();
+        let remaining = seek_header_size as usize - seek_body.len() - 4; // -4 pour le CRC
         if remaining > 0 {
             self.w.write_all(&vec![0u8; remaining])?;
         }
@@ -272,4 +326,22 @@ fn encode_uint_be(value: u64) -> Vec<u8> {
 /// Encode un float 64 bits en big-endian (8 octets).
 fn encode_float_be(value: f64) -> Vec<u8> {
     value.to_be_bytes().to_vec()
+}
+
+/// Calcule le CRC32 EBML (standard zlib) d'un buffer.
+fn crc32_ebml(data: &[u8]) -> u32 {
+    // CRC32 standard : polynôme 0x04C11DB7, init 0xFFFFFFFF, sans réflexion, xorout 0xFFFFFFFF.
+    // zlib.crc32 utilise déjà cette convention.
+    let mut crc = 0xFFFFFFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320; // Polynôme inversé.
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFF
 }

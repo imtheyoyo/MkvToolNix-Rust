@@ -172,6 +172,33 @@ pub fn encode_vint_rfc8794(value: u64) -> Vec<u8> {
     out
 }
 
+/// Encodage libebml (`CodedValueLength`) : marqueur au bit (8-CodedSize).
+/// Convention mkvmerge : le premier octet est `1 << (8 - n)` ORé avec les bits
+/// de données de poids fort. Pour n=2, valeur 66 → `40 42` (l'oracle), alors
+/// que RFC 8794 donnerait `c0 42`. Les seuils de `CodedSizeLength` (libebml)
+/// sont : <127→1, <16383→2, <2097151→3, <268435455→4, sinon 5.
+pub fn encode_vint_size_libebml(value: u64) -> Vec<u8> {
+    let n = if value < 127 {
+        1
+    } else if value < 16383 {
+        2
+    } else if value < 2097151 {
+        3
+    } else if value < 268435455 {
+        4
+    } else {
+        5
+    };
+    let mut out = vec![0u8; n];
+    let mut v = value;
+    for i in (0..n).rev() {
+        out[i] = (v & 0xFF) as u8;
+        v >>= 8;
+    }
+    out[0] |= 1u8 << (8 - n);
+    out
+}
+
 /// Encodage d'une taille sur exactement 8 octets (convention libebml pour les
 /// éléments maîtres : marqueur au bit 56, valeur sur les 56 bits restants).
 /// Les fichiers mkvmerge réels utilisent cette queue de 8 octets pour les
