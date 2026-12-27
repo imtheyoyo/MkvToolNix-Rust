@@ -26,7 +26,17 @@ jobs:
 
       - name: Build release
         working-directory: rust/gui
-        run: cargo build --release --bin mkvtoolnix-gui
+        shell: bash
+        run: set -o pipefail; cargo build --release --bin mkvtoolnix-gui --verbose 2>&1 | tee cargo-build.log
+
+      - name: Upload build log (diagnostic)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-windows
+          path: rust/gui/cargo-build.log
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Upload GUI artifact
         uses: actions/upload-artifact@v4
