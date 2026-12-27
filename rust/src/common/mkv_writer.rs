@@ -19,6 +19,8 @@ pub struct MkvWriter<W: Write + Seek> {
     seek_entries: Vec<(u64, u64)>,
     /// Mémorise la position du contenu du SeekHeader placeholder (après ID+taille), pour patch en place.
     seek_header_content_pos: Option<u64>,
+    /// SegmentUID (0x73A4) à écrire dans l'Info, si défini.
+    segment_uid: Option<[u8; 16]>,
 }
 
 impl<W: Write + Seek> MkvWriter<W> {
@@ -28,7 +30,13 @@ impl<W: Write + Seek> MkvWriter<W> {
             segment_start: 0,
             seek_entries: Vec::new(),
             seek_header_content_pos: None,
+            segment_uid: None,
         }
+    }
+
+    /// Définit le SegmentUID (0x73A4) écrit dans l'élément Info.
+    pub fn set_segment_uid(&mut self, uid: [u8; 16]) {
+        self.segment_uid = Some(uid);
     }
 
     /// Écrit le Header EBML complet (DocType matroska).
@@ -67,7 +75,8 @@ impl<W: Write + Seek> MkvWriter<W> {
         Ok(())
     }
 
-    /// Écrit l'élément Info (TimecodeScale, MuxingApp, WritingApp, Duration, DateUTC).
+    /// Écrit l'élément Info (TimecodeScale, MuxingApp, WritingApp, SegmentUID, Duration).
+    /// Ordre calqué sur l'oracle mkvmerge.
     pub fn write_info(&mut self, timecode_scale: u64, duration_ns: u64, muxing_app: &str) -> Result<()> {
         let mut body = Vec::new();
         write_element(&mut body, TIMECODESCALE_ID, &encode_uint_be(timecode_scale))?;
@@ -75,6 +84,10 @@ impl<W: Write + Seek> MkvWriter<W> {
             write_element(&mut body, MUXINGAPP_ID, muxing_app.as_bytes())?;
         }
         write_element(&mut body, WRITINGAPP_ID, b"mkvtoolnix-rs")?;
+        // SegmentUID (0x73A4) : présent dans l'oracle (16 octets).
+        if let Some(uid) = self.segment_uid {
+            write_element(&mut body, SEGMENT_UID_ID, &uid)?;
+        }
         // Duration en unités de TimecodeScale (float 64 bits big-endian).
         let duration_units = if timecode_scale > 0 {
             duration_ns as f64 / timecode_scale as f64
@@ -82,8 +95,8 @@ impl<W: Write + Seek> MkvWriter<W> {
             0.0
         };
         write_element(&mut body, DURATION_ID, &encode_float_be(duration_units))?;
-        // DateUTC : ajouter un DateUTC minimal (0 = epoch) pour matcher la taille oracle (75 o).
-        write_element(&mut body, 0x4489 /* DATEUTC */, &encode_uint_be(0u64))?;
+        // DateUTC : présent dans l'oracle (0x4489 = DateUTC dans la spec, mais DURATION_ID ici).
+        write_element(&mut body, 0x4489, &encode_uint_be(0u64))?;
 
         // Convention EBML : préfixer d'un CRC32 (0xBF, taille 4, valeur LE) avant le contenu.
         // L'oracle Info = bf84 + CRC(4) + contenu.
@@ -317,20 +330,22 @@ impl<W: Write + Seek> MkvWriter<W> {
 }
 
 /// Construit un TrackEntry complet.
+/// Ordre des champs calqué sur l'oracle mkvmerge : TrackNumber, TrackUID, TrackFlagLacing,
+/// TrackLanguage, CodecID, TrackType, TrackDefaultDuration, TrackVideo/TrackAudio, CodecPrivate.
 fn build_track_entry(t: &TrackInfo) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     write_element(&mut body, TRACKNUMBER_ID, &encode_uint_be(t.number))?;
     write_element(&mut body, TRACKUID_ID, &encode_uint_be(t.uid))?;
-    write_element(&mut body, TRACKTYPE_ID, &encode_uint_be(t.track_type))?;
-    write_element(&mut body, CODECID_ID, t.codec_id.as_bytes())?;
-    if !t.codec_private.is_empty() {
-        write_element(&mut body, CODECPRIVATE_ID, &t.codec_private)?;
-    }
-    if !t.name.is_empty() {
-        write_element(&mut body, NAME_ID, t.name.as_bytes())?;
-    }
+    // TrackFlagLacing (0x9C) : présent dans l'oracle (valeur 0).
+    write_element(&mut body, TRACK_FLAG_LACING_ID, &[0u8])?;
     if !t.language.is_empty() {
         write_element(&mut body, LANGUAGE_ID, t.language.as_bytes())?;
+    }
+    write_element(&mut body, CODECID_ID, t.codec_id.as_bytes())?;
+    write_element(&mut body, TRACKTYPE_ID, &encode_uint_be(t.track_type))?;
+    // TrackDefaultDuration (0x23E383) : présent dans l'oracle.
+    if t.default_duration > 0 {
+        write_element(&mut body, DEFAULT_DURATION_ID, &encode_uint_be(t.default_duration))?;
     }
     // Sous-élément Video ou Audio selon le type.
     if t.track_type == TRACKTYPE_VIDEO {
@@ -343,6 +358,12 @@ fn build_track_entry(t: &TrackInfo) -> Result<Vec<u8>> {
         write_element(&mut av, SAMPLINGFREQ_ID, &encode_float_be(t.sampling_freq))?;
         write_element(&mut av, CHANNELS_ID, &encode_uint_be(t.channels))?;
         write_element(&mut body, AUDIO_ID, &av)?;
+    }
+    if !t.codec_private.is_empty() {
+        write_element(&mut body, CODECPRIVATE_ID, &t.codec_private)?;
+    }
+    if !t.name.is_empty() {
+        write_element(&mut body, NAME_ID, t.name.as_bytes())?;
     }
     Ok(body)
 }

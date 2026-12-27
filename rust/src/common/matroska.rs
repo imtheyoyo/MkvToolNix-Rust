@@ -40,6 +40,8 @@ pub struct SegmentInfo {
     pub date_utc: Vec<u8>,
     pub muxing_app: String,
     pub writing_app: String,
+    /// SegmentUID (0x73A4), 16 octets, si présent dans le fichier source.
+    pub segment_uid: Option<[u8; 16]>,
 }
 
 /// Ouvre un fichier Matroska et retourne un lecteur EBML.
@@ -184,6 +186,14 @@ fn read_tracks_recursive<R: std::io::Read>(
             }
             MUXINGAPP_ID => info.muxing_app = String::from_utf8_lossy(&reader.read_data(size)?).into_owned(),
             WRITINGAPP_ID => info.writing_app = String::from_utf8_lossy(&reader.read_data(size)?).into_owned(),
+            SEGMENT_UID_ID => {
+                let data = reader.read_data(size)?;
+                if data.len() == 16 {
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&data);
+                    info.segment_uid = Some(arr);
+                }
+            }
             // Élément maîtresse : récursion (Info, Tracks, TrackEntry contenu dans Audio/Video...).
             _ if is_master_element(id) => {
                 let data = reader.read_data(size)?;

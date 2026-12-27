@@ -140,8 +140,12 @@ pub fn run(args: MergeArgs) -> Result<()> {
 
     // Étape 1 : analyse des entrées via common::matroska.
     let mut all_tracks = Vec::new();
+    let mut first_segment_uid: Option<[u8; 16]> = None;
     for input in &args.inputs {
         let (info, tracks) = crate::common::matroska::read_tracks(input)?;
+        if first_segment_uid.is_none() {
+            first_segment_uid = info.segment_uid;
+        }
         if !args.quiet {
             eprintln!("Fichier : {}", input.display());
             eprintln!("  Muxing app : {}", info.muxing_app);
@@ -176,7 +180,7 @@ pub fn run(args: MergeArgs) -> Result<()> {
     }
 
     // Étape 3 : écriture du Matroska de sortie (Header + Segment + Tracks + Clusters).
-    write_mkv(&args.output, &selected, &args.inputs)?;
+    write_mkv(&args.output, &selected, &args.inputs, first_segment_uid)?;
 
     if !args.quiet {
         eprintln!("Sortie : {} ({} pistes)", args.output.display(), selected.len());
@@ -265,10 +269,13 @@ fn select_tracks(
     Ok(result)
 }
 
-fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inputs: &[PathBuf]) -> Result<()> {
+fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inputs: &[PathBuf], segment_uid: Option<[u8; 16]>) -> Result<()> {
     use crate::common::mkv_writer::MkvWriter;
     let file = std::fs::File::create(path)?;
     let mut writer = MkvWriter::new(file);
+    if let Some(uid) = segment_uid {
+        writer.set_segment_uid(uid);
+    }
     writer.write_ebml_header()?;
     writer.begin_segment()?;
     // Ordre oracle : SeekHeader → Tags fantôme → Info → Tracks → Tags → Clusters → Cues.
@@ -510,8 +517,12 @@ fn run_split(args: &MergeArgs) -> Result<()> {
     let mut all_tracks = Vec::new();
     let mut default_duration = 0i64; // Durée par défaut d'une frame (ms), pour le split par durée
     let mut video_track_number: Option<u64> = None; // TrackNumber de la première piste vidéo
+    let mut first_segment_uid: Option<[u8; 16]> = None;
     for input in &args.inputs {
-        let (_info, tracks) = crate::common::matroska::read_tracks(input)?;
+        let (info, tracks) = crate::common::matroska::read_tracks(input)?;
+        if first_segment_uid.is_none() {
+            first_segment_uid = info.segment_uid;
+        }
         // Utiliser le default_duration de la première piste vidéo trouvée.
         for t in &tracks {
             if t.track_type == 1 { // video
@@ -593,6 +604,9 @@ fn run_split(args: &MergeArgs) -> Result<()> {
         
         let file = std::fs::File::create(&new_path)?;
         let mut writer = MkvWriter::new(BufWriter::new(file));
+        if let Some(uid) = first_segment_uid {
+            writer.set_segment_uid(uid);
+        }
         writer.write_ebml_header()?;
         writer.begin_segment()?;
         // Ordre oracle : SeekHeader → Tags fantôme → Info → Tracks → Tags → Clusters → Cues.

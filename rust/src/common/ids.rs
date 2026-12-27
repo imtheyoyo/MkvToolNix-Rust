@@ -86,6 +86,8 @@ pub const LANGUAGE_ID: u64 = 0x22B59C;
 pub const LANGUAGE_IETF_ID: u64 = 0x22B59D;
 pub const DEFAULT_DURATION_ID: u64 = 0x23E383;
 pub const DEFAULT_DECODABLE_FLAGS_ID: u64 = 0x9A;
+pub const TRACK_FLAG_LACING_ID: u64 = 0x9C;
+pub const SEGMENT_FAMILY_ID: u64 = 0x73A5; // SegmentFamily (0x73A5) si présent.
 
 // --- Propriétés de piste (mkvpropedit, IDs d'après la spec officielle RFC 9559) ---
 pub const FLAG_ENABLED_ID: u64 = 0xB9;
