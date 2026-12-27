@@ -6,12 +6,12 @@ edition = "2021"
 [workspace]
 
 [dependencies]
+anyhow = "1"
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.29"
 egui_extras = { version = "0.29", features = ["all_loaders"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-# mkvtoolnix-rs = { path = ".." }  # TODO: réactiver quand le parent sera portable
-mkvtoolnix-rs = { path = ".." }
+# mkvtoolnix-rs = { path = ".." }  # désactivé : hérite des features plateforme du parent et casse la CI Windows (voir skill rust-windows-gui)
 
 [target.'cfg(unix)'.dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11"] }

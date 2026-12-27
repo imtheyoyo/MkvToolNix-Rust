@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use mkvtoolnix_rs::merge::{self, MergeArgs};
+use crate::backend::merge::{self, MergeArgs};
 
 // ---------------------------------------------------------------------------
 // Thème
@@ -572,7 +572,7 @@ impl MkvToolNixApp {
             return;
         }
         let file = PathBuf::from(path);
-        match mkvtoolnix_rs::common::matroska::read_tracks(&file) {
+        match crate::backend::matroska::read_tracks(&file) {
             Ok((info, tracks)) => {
                 let duration_ns = info.duration.saturating_mul(info.timecode_scale.max(1));
                 let mut out = String::new();
@@ -587,12 +587,12 @@ impl MkvToolNixApp {
                         "  Piste {} : {} ({})\n",
                         t.number, t.codec_id, t.name
                     ));
-                    if t.track_type == mkvtoolnix_rs::common::ids::TRACKTYPE_VIDEO {
+                    if t.track_type == crate::backend::ids::TRACKTYPE_VIDEO {
                         out.push_str(&format!(
                             "    Video : {}x{}\n",
                             t.pixel_width, t.pixel_height
                         ));
-                    } else if t.track_type == mkvtoolnix_rs::common::ids::TRACKTYPE_AUDIO {
+                    } else if t.track_type == crate::backend::ids::TRACKTYPE_AUDIO {
                         out.push_str(&format!(
                             "    Audio : {:.0} Hz, {} canaux\n",
                             t.sampling_freq, t.channels
