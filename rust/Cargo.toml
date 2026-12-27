@@ -15,3 +15,6 @@ predicates = "3"
 
 [profile.release]
 lto = "thin"
+
+[workspace]
+members = ["gui"]
