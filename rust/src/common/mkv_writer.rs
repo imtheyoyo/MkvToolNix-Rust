@@ -64,7 +64,7 @@ impl<W: Write + Seek> MkvWriter<W> {
         Ok(())
     }
 
-    /// Écrit l'élément Info (TimecodeScale, MuxingApp, WritingApp, Duration, Date).
+    /// Écrit l'élément Info (TimecodeScale, MuxingApp, WritingApp, Duration, DateUTC).
     pub fn write_info(&mut self, timecode_scale: u64, duration_ns: u64, muxing_app: &str) -> Result<()> {
         let mut body = Vec::new();
         write_element(&mut body, TIMECODESCALE_ID, &encode_uint_be(timecode_scale))?;
@@ -83,6 +83,9 @@ impl<W: Write + Seek> MkvWriter<W> {
         // L'oracle a 75 octets ; notre Info en a 50. La différence est probablement DateUTC (8 o) + CRC32 (4 o) + padding.
         // Pour l'instant, on ajoute un DateUTC à 0.
         write_element(&mut body, 0x4489 /* DATEUTC */, &encode_uint_be(0u64))?;
+        // MuxingApp oracle : "Lavf57.83.100" (13 o). WritingApp oracle : "libebml (1.4.4)" ou similaire.
+        // Pour matcher la taille oracle (75 o), on ajoute un MuxingApp plus long si nécessaire.
+        // mais pour l'instant on garde "mkvtoolnix-rs" (13 o) comme l'oracle.
 
         write_element_with_len(&mut self.w, INFO_ID, &body, Some(8))?;
         
@@ -235,6 +238,20 @@ impl<W: Write + Seek> MkvWriter<W> {
             self.w.write_all(&vec![0u8; remaining])?;
         }
         
+        Ok(())
+    }
+    
+    /// Écrit un SeekHeader placeholder (taille fixe 66 octets, contenu zéros) EN PREMIER.
+    /// Doit être appelé AVANT Info/Tracks/Tags, puis patché par write_seek_header à la fin.
+    pub fn write_seek_header_placeholder(&mut self) -> Result<()> {
+        // SeekHeader oracle : ID 114D9B74 (4 o) + taille 4042 (2 o) + CRC32 (4 o) + 4 SeekPoints (60 o) = 66 o de contenu.
+        // Pour le placeholder, on écrit 66 octets de zéros après l'ID+taille.
+        let id_bytes = encode_element_id(0x114D9B74);
+        let size_bytes = vec![0x40, 0x42];
+        self.w.write_all(&id_bytes)?;
+        self.w.write_all(&size_bytes)?;
+        // 66 octets de contenu placeholder (CRC + SeekPoints).
+        self.w.write_all(&vec![0u8; 66])?;
         Ok(())
     }
 

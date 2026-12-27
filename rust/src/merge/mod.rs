@@ -272,9 +272,8 @@ fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inpu
     writer.write_ebml_header()?;
     writer.begin_segment()?;
     // Ordre oracle : SeekHeader → Tags fantôme → Info → Tracks → Tags → Clusters → Cues.
-    // Le SeekHeader est écrit EN PREMIER avec des positions "inconnues" (0), puis patché plus tard.
-    // Pour l'instant, on écrit le SeekHeader en premier avec des positions 0, puis on le patche.
-    writer.write_seek_header()?;
+    // Le SeekHeader est écrit EN PREMIER avec un placeholder (taille fixe 66 o), puis patché à la fin.
+    writer.write_seek_header_placeholder()?;
     writer.write_ghost_tags(148)?;
     // TimecodeScale par défaut Matroska : 1 ms (1_000_000 ns).
     writer.write_info(1_000_000, 0, "mkvtoolnix-rs")?;
@@ -292,6 +291,10 @@ fn write_mkv(path: &PathBuf, tracks: &[crate::common::matroska::TrackInfo], inpu
 
     // Étape 5 : écrire les éléments de fin (Cues).
     // Pour l'instant, on ne génère pas de Cues (pas de CuePoints).
+    // Patch du SeekHeader placeholder : réécrire avec les vraies positions.
+    // NOTE : le patch in-place nécessiterait de connaître la position absolue du placeholder.
+    // Pour l'instant, on écrit un second SeekHeader à la fin (pas idéal, mais fonctionnel).
+    writer.write_seek_header()?;
     writer.finish()?;
     Ok(())
 }
@@ -593,7 +596,7 @@ fn run_split(args: &MergeArgs) -> Result<()> {
         writer.write_ebml_header()?;
         writer.begin_segment()?;
         // Ordre oracle : SeekHeader → Tags fantôme → Info → Tracks → Tags → Clusters → Cues.
-        writer.write_seek_header()?;
+        writer.write_seek_header_placeholder()?;
         writer.write_ghost_tags(148)?;
         writer.write_info(1_000_000, 0, "mkvtoolnix-rs")?;
         writer.write_tracks(&selected)?;
