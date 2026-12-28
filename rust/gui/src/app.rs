@@ -448,11 +448,16 @@ impl MkvToolNixApp {
                     Some(PathBuf::from(text.trim()))
                 };
             }
-            if ui.button("…").clicked() {
-                self.log(
-                    "Saisissez le chemin complet de la sortie (dialog natif à venir).",
-                    LogLevel::Info,
-                );
+            if ui.button("… Parcourir").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Choisir le fichier de sortie")
+                    .add_filter("Matroska", &["mkv", "webm"])
+                    .save_file()
+                {
+                    let display = path.display().to_string();
+                    self.output_file = Some(path);
+                    self.log(format!("Sortie : {}", display), LogLevel::Info);
+                }
             }
         });
 
@@ -481,6 +486,17 @@ impl MkvToolNixApp {
             }
             if ui.button("+ Ajouter").clicked() {
                 self.add_manual_file();
+            }
+            if ui.button("… Parcourir").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Choisir un fichier Matroska")
+                    .add_filter("Matroska", &["mkv", "webm"])
+                    .pick_file()
+                {
+                    let display = path.display().to_string();
+                    self.input_files.push(FileEntry::new(path));
+                    self.log(format!("Fichier ajouté : {}", display), LogLevel::Info);
+                }
             }
         });
     }
@@ -547,6 +563,16 @@ impl MkvToolNixApp {
             let resp = ui.text_edit_singleline(&mut self.info_path);
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.run_info();
+            }
+            if ui.button("… Parcourir").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Choisir un fichier à analyser")
+                    .add_filter("Matroska", &["mkv", "webm"])
+                    .pick_file()
+                {
+                    self.info_path = path.to_string_lossy().to_string();
+                    self.run_info();
+                }
             }
             if ui.button("Analyser").clicked() {
                 self.run_info();
