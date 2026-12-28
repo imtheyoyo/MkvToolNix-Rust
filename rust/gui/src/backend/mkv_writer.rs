@@ -3,7 +3,7 @@
 //! Produit un fichier MKV valide : Header EBML + Segment (Info + Tracks + Clusters).
 //! La structure suit exactement celle observée dans les fichiers mkvmerge 104.0.
 
-use super::ebml::{encode_element_id, encode_vint_size, encode_vint_size_8, encode_vint_size_libebml};
+use super::ebml::{encode_element_id, encode_vint_size, encode_vint_size_8};
 use super::ids::*;
 use super::matroska::TrackInfo;
 use anyhow::Result;
