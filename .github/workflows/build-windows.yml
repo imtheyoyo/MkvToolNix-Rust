@@ -44,3 +44,15 @@ jobs:
           name: mkvtoolnix-gui-windows
           path: rust/gui/target/release/mkvtoolnix-gui.exe
           retention-days: 30
+
+      - name: Create Release (Windows GUI)
+        if: github.ref == 'refs/heads/master' && success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: win-gui-${{ github.sha }}
+          name: Windows GUI ${{ github.sha }}
+          files: rust/gui/target/release/mkvtoolnix-gui.exe
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: *** secrets.GITHUB_TOKEN }}
