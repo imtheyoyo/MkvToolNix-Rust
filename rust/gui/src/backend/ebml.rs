@@ -69,6 +69,19 @@ impl<R: Read> EbmlReader<R> {
         Ok(buf)
     }
 
+    /// Saute `size` octets avec un buffer de taille bornée (jamais `size` en RAM).
+    pub fn skip(&mut self, size: u64) -> Result<()> {
+        const CHUNK: usize = 64 * 1024;
+        let mut remaining = size;
+        let mut buf = vec![0u8; CHUNK.min(size as usize).max(1)];
+        while remaining > 0 {
+            let n = buf.len().min(remaining as usize);
+            self.inner.read_exact(&mut buf[..n])?;
+            remaining -= n as u64;
+        }
+        Ok(())
+    }
+
     /// Lit une VINT complète depuis le flux : octets bruts + nombre total d'octets.
     fn read_vint_bytes(&mut self) -> Result<(Vec<u8>, usize)> {
         let first = self.read_u8()?;

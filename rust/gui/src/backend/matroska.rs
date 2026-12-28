@@ -201,7 +201,9 @@ fn read_tracks_recursive<R: std::io::Read>(
                 read_tracks_recursive(&mut sub, info, tracks)?;
             }
             _ => {
-                reader.read_data(size)?; // ignorer
+                // Ignorer sans allouer `size` : les Clusters d'un gros fichier
+                // peuvent peser des centaines de Mo (OOM / plantage Windows).
+                reader.skip(size)?;
             }
         }
     }
