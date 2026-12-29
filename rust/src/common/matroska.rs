@@ -3,7 +3,7 @@
 
 use crate::common::ebml::EbmlReader;
 use crate::common::ids::*;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -52,11 +52,19 @@ pub fn open_reader(path: &Path) -> Result<EbmlReader<BufReader<File>>> {
 
 /// Lit les pistes d'un fichier Matroska via le segment `Tracks`.
 /// Retourne (SegmentInfo, Vec<TrackInfo>).
+///
+/// Parcours en flux borné : les éléments maîtres (EBML, Segment, Info, Tracks…)
+/// sont descendus en récursion sans être alloués ; les Clusters et éléments
+/// simples sont sautés par `skip` 64 Ko. Ne charge donc jamais le fichier
+/// entier en RAM, y compris sur des fichiers de plusieurs Go.
 pub fn read_tracks(path: &Path) -> Result<(SegmentInfo, Vec<TrackInfo>)> {
+    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut reader = open_reader(path)?;
+    // `end` = fin du fichier, ou u64::MAX si la taille est inconnue.
+    let end = if file_size > 0 { file_size } else { u64::MAX };
     let mut info = SegmentInfo::default();
     let mut tracks = Vec::new();
-    read_tracks_recursive(&mut reader, &mut info, &mut tracks)?;
+    read_tracks_recursive_bounded(&mut reader, &mut info, &mut tracks, end)?;
     Ok((info, tracks))
 }
 
@@ -80,12 +88,11 @@ pub fn read_clusters(path: &Path) -> Result<Vec<Vec<u8>>> {
 /// Parcourt un fichier Matroska en flux et appelle `f` pour chaque Cluster
 /// (charge utile brute). N'accumule jamais tous les clusters en RAM : adapté
 /// aux gros fichiers (plusieurs Go).
-pub fn stream_clusters<F>(path: &Path, mut f: F) -> Result<()>
+pub fn stream_clusters<F>(path: &Path, f: F) -> Result<()>
 where
     F: FnMut(Vec<u8>) -> Result<()>,
 {
-    let mut reader = open_reader(path)?;
-    stream_clusters_recursive(&mut reader, &mut f)
+    stream_clusters_with_pos(path, f, |_| {})
 }
 
 /// Comme stream_clusters mais expose la progression (0-100) via un callback supplémentaire.
@@ -94,86 +101,98 @@ where
     F: FnMut(Vec<u8>) -> Result<()>,
     G: FnMut(u64),
 {
-    let mut reader = open_reader(path)?;
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    stream_clusters_recursive_pos(&mut reader, &mut f, &mut on_progress, file_size)
-}
+    let mut reader = open_reader(path)?;
+    on_progress(0);
 
-fn stream_clusters_recursive_pos<R: std::io::Read + std::io::Seek, F, G>(reader: &mut EbmlReader<R>, f: &mut F, on_progress: &mut G, file_size: u64) -> Result<()>
-where
-    F: FnMut(Vec<u8>) -> Result<()>,
-    G: FnMut(u64),
-{
+    let ebml_id = match reader.read_element_id() {
+        Ok(id) => id,
+        Err(_) => return Ok(()),
+    };
+    if ebml_id != EBML_HEADER_ID {
+        bail!("En-tête EBML introuvable");
+    }
+    let (ebml_size, ebml_unknown) = reader.read_element_size()?;
+    if ebml_unknown {
+        bail!("En-tête EBML à taille inconnue non supporté");
+    }
+    reader.skip(ebml_size)?;
+
+    let segment_id = match reader.read_element_id() {
+        Ok(id) => id,
+        Err(_) => return Ok(()),
+    };
+    if segment_id != SEGMENT_ID {
+        bail!("Segment Matroska introuvable");
+    }
+    let (_segment_size, _segment_unknown) = reader.read_element_size()?;
+
     loop {
         let id = match reader.read_element_id() {
             Ok(id) => id,
-            Err(_) => return Ok(()),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) =>
+            {
+                break
+            }
+            Err(error) => return Err(error),
         };
-        let (size, _unknown) = reader.read_element_size()?;
+        let (size, unknown) = reader.read_element_size()?;
         if id == CLUSTER_ID {
-            // Progression : position APRÈS lecture du cluster comme le vrai
-            // tracks.cpp:499 (getFilePointer() après read_next_cluster — le pointeur
-            // est alors en fin de contenu du cluster).
-            let pos = if file_size > 0 {
-                let read_pos = reader.position();
-                read_pos * 100 / file_size
+            // Cluster à taille inconnue : s'étend jusqu'à la fin du fichier.
+            // On lit le contenu restant une seule fois, puis on s'arrête.
+            let data = if unknown {
+                let pos = reader.position();
+                reader.read_data(file_size.saturating_sub(pos))?
             } else {
-                0
+                reader.read_data(size)?
             };
-            on_progress(pos);
-            let data = reader.read_data(size)?;
             f(data)?;
-        } else if is_master_element(id) {
-            // Récursion dans les maîtres (Segment, Tracks, etc.) pour trouver les Clusters.
-            let data = reader.read_data(size)?;
-            let mut sub = EbmlReader::new(std::io::Cursor::new(data));
-            stream_clusters_recursive_pos(&mut sub, f, on_progress, file_size)?;
+            let position = reader.position().min(file_size);
+            on_progress(if file_size == 0 {
+                0
+            } else {
+                position.saturating_mul(100) / file_size
+            });
         } else {
-            // Élément simple : ignorer.
-            let _ = reader.read_data(size)?;
+            // Tout le reste (SeekHeader, Info, Tracks, Tags, Cues…) est
+            // sauté par `skip` 64 Ko, sans jamais allouer `size`.
+            reader.skip(size)?;
         }
     }
+    on_progress(100);
+    Ok(())
 }
 
-fn stream_clusters_recursive<R: std::io::Read, F>(reader: &mut EbmlReader<R>, f: &mut F) -> Result<()>
-where
-    F: FnMut(Vec<u8>) -> Result<()>,
-{
-    loop {
-        let id = match reader.read_element_id() {
-            Ok(id) => id,
-            Err(_) => return Ok(()),
-        };
-        let (size, _unknown) = reader.read_element_size()?;
-        if id == CLUSTER_ID {
-            // Charge utile du Cluster : transférée à `f` puis libérée (streaming).
-            let data = reader.read_data(size)?;
-            f(data)?;
-        } else if is_master_element(id) {
-            // Récursion dans les maîtres (Segment, Tracks, etc.) pour trouver les Clusters.
-            let data = reader.read_data(size)?;
-            let mut sub = EbmlReader::new(std::io::Cursor::new(data));
-            stream_clusters_recursive(&mut sub, f)?;
-        } else {
-            // Élément simple : ignorer.
-            let _ = reader.read_data(size)?;
-        }
-    }
-}
-
-fn read_tracks_recursive<R: std::io::Read>(
+fn read_tracks_recursive_bounded<R: std::io::Read + std::io::Seek>(
     reader: &mut EbmlReader<R>,
     info: &mut SegmentInfo,
     tracks: &mut Vec<TrackInfo>,
+    end: u64,
 ) -> Result<()> {
-    // Lit des éléments jusqu'à la fin du flux parent (ou EOF).
-    loop {
+    while reader.position() < end {
         let id = match reader.read_element_id() {
             Ok(id) => id,
-            Err(_) => return Ok(()), // EOF
+            Err(_) => break, // EOF
         };
-        let (size, _unknown) = reader.read_element_size()?;
+        let (size, unknown) = reader.read_element_size()?;
+        if unknown {
+            // Taille inconnue : on lit jusqu'à `end` (fin du fichier ou du
+            // parent) sans jamais aller au-delà, puis on termine ce niveau.
+            if !is_master_element(id) {
+                break;
+            }
+            read_tracks_recursive_bounded(reader, info, tracks, end)?;
+            return Ok(());
+        }
+        let content_end = reader.position().saturating_add(size).min(end);
         match id {
+            CLUSTER_ID => {
+                // Ne pas charger le contenu : saut borné.
+                reader.skip(size)?;
+            }
             TRACKENTRY_ID => {
                 let data = reader.read_data(size)?;
                 tracks.push(parse_track_entry(&data)?);
@@ -194,17 +213,25 @@ fn read_tracks_recursive<R: std::io::Read>(
                     info.segment_uid = Some(arr);
                 }
             }
-            // Élément maîtresse : récursion (Info, Tracks, TrackEntry contenu dans Audio/Video...).
+            // Élément maître (EBML, Segment, Info, Tracks…) : récursion en
+            // flux bornée par content_end — ne jamais skip() son contenu,
+            // sinon Info/Tracks (dans le Segment) seraient sautés.
             _ if is_master_element(id) => {
-                let data = reader.read_data(size)?;
-                let mut sub = EbmlReader::new(std::io::Cursor::new(data));
-                read_tracks_recursive(&mut sub, info, tracks)?;
+                read_tracks_recursive_bounded(reader, info, tracks, content_end)?;
+                // Ramener le curseur exactement à la fin déclarée (en cas de
+                // contenu mal formé, la boucle interne peut s'arrêter tôt).
+                let remaining = content_end.saturating_sub(reader.position());
+                if remaining > 0 {
+                    reader.skip(remaining)?;
+                }
             }
             _ => {
-                reader.read_data(size)?; // ignorer
+                // Élément simple : ignorer sans allouer `size`.
+                reader.skip(size)?;
             }
         }
     }
+    Ok(())
 }
 
 pub fn is_master_element(id: u64) -> bool {
