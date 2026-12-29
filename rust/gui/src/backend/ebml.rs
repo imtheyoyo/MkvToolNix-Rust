@@ -26,7 +26,6 @@ pub struct EbmlReader<R: Read> {
 
 impl<R: Read + Seek> EbmlReader<R> {
     /// Retourne la position actuelle du curseur.
-    #[allow(dead_code)]
     pub fn position(&mut self) -> u64 {
         self.inner.stream_position().unwrap_or(0)
     }
@@ -64,20 +63,21 @@ impl<R: Read> EbmlReader<R> {
 
     /// Lit `size` octets de contenu.
     pub fn read_data(&mut self, size: u64) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; size as usize];
+        let size = usize::try_from(size)
+            .map_err(|_| anyhow::anyhow!("Élément EBML trop grand pour cette plateforme"))?;
+        let mut buf = vec![0u8; size];
         self.inner.read_exact(&mut buf)?;
         Ok(buf)
     }
 
     /// Saute `size` octets avec un buffer de taille bornée (jamais `size` en RAM).
-    pub fn skip(&mut self, size: u64) -> Result<()> {
+    pub fn skip(&mut self, mut size: u64) -> Result<()> {
         const CHUNK: usize = 64 * 1024;
-        let mut remaining = size;
-        let mut buf = vec![0u8; CHUNK.min(size as usize).max(1)];
-        while remaining > 0 {
-            let n = buf.len().min(remaining as usize);
+        let mut buf = [0u8; CHUNK];
+        while size > 0 {
+            let n = usize::try_from(size.min(CHUNK as u64)).unwrap();
             self.inner.read_exact(&mut buf[..n])?;
-            remaining -= n as u64;
+            size -= n as u64;
         }
         Ok(())
     }

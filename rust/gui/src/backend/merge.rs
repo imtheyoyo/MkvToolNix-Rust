@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 
 #[derive(Debug)]
 pub struct MergeArgs {
@@ -96,6 +97,11 @@ pub struct MergeArgs {
 }
 
 pub fn run(args: MergeArgs) -> Result<()> {
+    run_with_progress(args, None)
+}
+
+/// Comme run mais reporte la progression (0-100) pendant le scan des Clusters.
+pub fn run_with_progress(args: MergeArgs, progress_tx: Option<Sender<u64>>) -> Result<()> {
     // Mode --identify : afficher les infos des fichiers source et quitter.
     if args.identify || args.identify_json {
         return identify_files(&args.inputs, args.identify_json);
@@ -111,8 +117,14 @@ pub fn run(args: MergeArgs) -> Result<()> {
     // Étape 1 : analyse des entrées via common::matroska.
     let mut all_tracks = Vec::new();
     let mut first_segment_uid: Option<[u8; 16]> = None;
-    for input in &args.inputs {
-        let (info, tracks) = super::matroska::read_tracks(input)?;
+    let total_inputs = args.inputs.len().max(1) as u64;
+    for (idx, input) in args.inputs.iter().enumerate() {
+        let (info, tracks) = super::matroska::read_tracks_with_progress(input, &mut |pct| {
+            if let Some(tx) = &progress_tx {
+                // Progression globale : fraction du fichier courant.
+                let _ = tx.send((idx as u64 * 100 + pct) / total_inputs);
+            }
+        })?;
         if first_segment_uid.is_none() {
             first_segment_uid = info.segment_uid;
         }
@@ -120,7 +132,10 @@ pub fn run(args: MergeArgs) -> Result<()> {
             eprintln!("Fichier : {}", input.display());
             eprintln!("  Muxing app : {}", info.muxing_app);
             for t in &tracks {
-                eprintln!("  Piste {} : {} ({}), {} Hz, {} canaux", t.number, t.codec_id, t.name, t.sampling_freq, t.channels);
+                eprintln!(
+                    "  Piste {} : {} ({}), {} Hz, {} canaux",
+                    t.number, t.codec_id, t.name, t.sampling_freq, t.channels
+                );
             }
         }
         all_tracks.extend(tracks);

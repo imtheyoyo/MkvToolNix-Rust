@@ -84,6 +84,7 @@ impl Page {
 /// Messages envoyés par le thread de fusion vers l'UI.
 enum MergeEvent {
     Log(String),
+    Progress(u64),
     Done(Result<(), String>),
 }
 
@@ -140,6 +141,8 @@ pub struct MkvToolNixApp {
     split_files: Vec<PathBuf>,
     #[allow(dead_code)]
     split_output: Option<PathBuf>,
+    /// Progression de la fusion en cours (0-100). None = inactif.
+    merge_progress: Option<u64>,
     /// Spinners animés : on redemande un repaint chaque frame si actif.
     wants_repaint: bool,
 }
@@ -162,6 +165,7 @@ impl MkvToolNixApp {
             info_output: None,
             split_files: Vec::new(),
             split_output: None,
+            merge_progress: None,
             wants_repaint: false,
         }
     }
@@ -199,6 +203,9 @@ impl MkvToolNixApp {
         for ev in events {
             match ev {
                 MergeEvent::Log(msg) => self.log(msg, LogLevel::Info),
+                MergeEvent::Progress(pct) => {
+                    self.merge_progress = Some(pct.min(100));
+                }
                 MergeEvent::Done(res) => {
                     match res {
                         Ok(()) => self.log("Fusion terminée avec succès.", LogLevel::Ok),
@@ -210,6 +217,7 @@ impl MkvToolNixApp {
         }
         if done {
             self.merge_job = None;
+            self.merge_progress = None;
         }
     }
 
@@ -280,15 +288,29 @@ impl MkvToolNixApp {
         );
         self.wants_repaint = true;
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx): (
+            std::sync::mpsc::Sender<MergeEvent>,
+            std::sync::mpsc::Receiver<MergeEvent>,
+        ) = mpsc::channel();
         let tx_log = tx.clone();
+        let tx_main = tx.clone();
+        let (tx_progress, rx_progress): (
+            std::sync::mpsc::Sender<u64>,
+            std::sync::mpsc::Receiver<u64>,
+        ) = mpsc::channel();
         thread::spawn(move || {
-            let result = merge::run(args);
+            let result = merge::run_with_progress(args, Some(tx_progress));
             let _ = tx_log.send(MergeEvent::Log(format!(
                 "Sortie : {}",
                 result.as_ref().map(|_| "écrite").unwrap_or("non écrite")
             )));
             let _ = tx.send(MergeEvent::Done(result.map_err(|e| e.to_string())));
+        });
+        // Relais de la progression dans le canal principal.
+        thread::spawn(move || {
+            for pct in rx_progress {
+                let _ = tx_main.send(MergeEvent::Progress(pct));
+            }
         });
         self.merge_job = Some(MergeJob { rx: Some(rx) });
     }
@@ -360,6 +382,19 @@ impl eframe::App for MkvToolNixApp {
         // Repaint continu tant qu'un traitement tourne (spinner animé).
         if self.wants_repaint || self.merge_job.is_some() {
             ctx.request_repaint();
+        }
+
+        // Barre de progression de la fusion (bas de la fenêtre).
+        if let Some(pct) = self.merge_progress {
+            egui::TopBottomPanel::bottom("progress_bar")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.add(
+                        egui::ProgressBar::new((pct as f32) / 100.0)
+                            .text(format!("Progression : {pct} %"))
+                            .desired_width(f32::INFINITY),
+                    );
+                });
         }
     }
 }
